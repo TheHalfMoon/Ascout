@@ -11,6 +11,7 @@ const checkControl = vi.hoisted(() => ({
   calls: 0,
   args: [] as unknown[][],
   throws: false,
+  sandboxRefused: false,
 }));
 
 vi.mock("../src/check.js", async (importOriginal) => {
@@ -20,12 +21,14 @@ vi.mock("../src/check.js", async (importOriginal) => {
     runCheck: async (...args: unknown[]) => {
       checkControl.calls += 1;
       checkControl.args.push(args);
+      if (checkControl.sandboxRefused) throw new actual.TaskSandboxRefusedError("sandbox unavailable");
       if (checkControl.throws) throw new Error("check failed at " + String(args[0]));
       return { receipt: checkControl.receipt, terminalSummary: "check summary" };
     },
   };
 });
 
+import { composeSourceState } from "../src/check.js";
 import { runCli } from "../src/cli.js";
 import {
   buildTestNotRunReportV2,
@@ -106,7 +109,7 @@ describe("testRunResultFromReceiptV1", () => {
 
   it("keeps the missing engines visible on a finding", () => {
     const result = testRunResultFromReceiptV1("DEEP", receipt(1, ["FAIL"]));
-    expect(result.kind === "report" && result.report.not_run.length).toBe(3);
+    expect(result.kind === "report" && result.report.not_run.length).toBe(1);
   });
 
   it("says the plan's effects are not enforced", () => {
@@ -115,13 +118,15 @@ describe("testRunResultFromReceiptV1", () => {
   });
 
   it("lists exactly the engines each profile requires but cannot run", () => {
+    const quick = testRunResultFromReceiptV1("QUICK", receipt(0));
     const deep = testRunResultFromReceiptV1("DEEP", receipt(0));
     const release = testRunResultFromReceiptV1("RELEASE", receipt(0));
     const standard = testRunResultFromReceiptV1("STANDARD", receipt(0));
     const names = (result: typeof deep) => (result.kind === "report" ? result.report.not_run.map((item) => item.capability) : []);
+    expect(names(quick)).toEqual([]);
     expect(names(standard)).toEqual([]);
-    expect(names(deep)).toEqual(["mutation", "property-fuzz", "browser"]);
-    expect(names(release)).toEqual(["mutation", "property-fuzz", "browser", "contract", "performance-recovery"]);
+    expect(names(deep)).toEqual(["browser"]);
+    expect(names(release)).toEqual(["browser"]);
   });
 
   it("counts only tasks that executed", () => {
@@ -138,10 +143,10 @@ describe("testRunResultFromReceiptV1", () => {
 });
 
 describe("buildTestNotRunReportV2", () => {
-  it("reports QUICK as having no qualified engine", () => {
-    const report = buildTestNotRunReportV2("QUICK", "ENGINE_NOT_QUALIFIED");
+  it("reports ENGINE_NOT_QUALIFIED with profile not_run capabilities", () => {
+    const report = buildTestNotRunReportV2("DEEP", "ENGINE_NOT_QUALIFIED");
     expect([report.outcome, report.exit_code, report.executed_count, report.check]).toEqual(["NOT_RUN", 4, 0, null]);
-    expect(report.not_run.map((item) => item.capability)).toEqual(["quick-tests"]);
+    expect(report.not_run.map((item) => item.capability)).toEqual(["browser"]);
   });
 
   it("lists check as not run outside a repository", () => {
@@ -172,6 +177,7 @@ describe("ascout test running check", { timeout: 60_000 }, () => {
     checkControl.calls = 0;
     checkControl.args = [];
     checkControl.throws = false;
+    checkControl.sandboxRefused = false;
   });
 
   function captured() {
@@ -189,18 +195,26 @@ describe("ascout test running check", { timeout: 60_000 }, () => {
     const out = captured();
     expect(await runCli(["test", "--format", "json"])).toBe(0);
     expect(checkControl.calls).toBe(1);
-    // check runs over this repository with no admission override, and can be cancelled.
-    expect(checkControl.args).toEqual([[process.cwd(), { signal: expect.any(AbortSignal) }]]);
-    expect(out.json()).toMatchObject({ schema_version: 2, outcome: "COMPLETE", exit_code: 0, executed_count: 1 });
+    // check runs over this repository with profile wall-time budget enforced, no admission override, and cancellation.
+    expect(checkControl.args).toEqual([[process.cwd(), { signal: expect.any(AbortSignal), budgetMs: 300_000 }]]);
+    expect(out.json()).toMatchObject({ schema_version: 2, outcome: "COMPLETE", exit_code: 0, executed_count: 1, budget_enforced: true });
   });
 
   it("exits 1 for a check failure, even under DEEP's missing engines", async () => {
-    checkControl.receipt = receipt(1, ["FAIL"]);
+    const actualSource = composeSourceState(repo);
+    const failed = receipt(1, ["FAIL"]);
+    checkControl.receipt = {
+      ...failed,
+      source: {
+        start: { head_sha: actualSource.head_sha, tree_digest: actualSource.tree_digest },
+        end: null,
+      },
+    };
     const out = captured();
     expect(await runCli(["test", "--profile", "deep", "--format", "json"])).toBe(1);
     const report = out.json();
-    expect(report).toMatchObject({ outcome: "FINDINGS", exit_code: 1 });
-    expect(report.not_run.map((item: { capability: string }) => item.capability)).toEqual(["mutation", "property-fuzz", "browser"]);
+    expect(report).toMatchObject({ outcome: "FINDINGS", exit_code: 1, budget_enforced: true });
+    expect(report.not_run.map((item: { capability: string }) => item.capability)).toEqual(["browser"]);
   });
 
   it("exits 2 with stdout empty when check reports an error", async () => {
@@ -217,6 +231,12 @@ describe("ascout test running check", { timeout: 60_000 }, () => {
     expect(await runCli(["test", "--format", "json"])).toBe(2);
     expect(out.stdout).not.toHaveBeenCalled();
     expect(out.stderr.mock.calls.flat().map(String).join("\n")).not.toContain(repo);
+
+    checkControl.throws = false;
+    checkControl.sandboxRefused = true;
+    const sbOut = captured();
+    expect(await runCli(["test", "--sandbox", "--format", "json"])).toBe(2);
+    expect(sbOut.stdout).not.toHaveBeenCalled();
   });
 
   it("exits 2 from a repository subdirectory without running check", async () => {
@@ -244,12 +264,13 @@ describe("ascout test running check", { timeout: 60_000 }, () => {
     }
   });
 
-  it("never runs check for QUICK", async () => {
+  it("runs check with the 60s QUICK budget inside a repository", async () => {
     checkControl.receipt = receipt(0);
     const out = captured();
-    expect(await runCli(["test", "--profile", "quick", "--format", "json"])).toBe(4);
-    expect(checkControl.calls).toBe(0);
-    expect(out.json()).toMatchObject({ outcome: "NOT_RUN", reason_code: "ENGINE_NOT_QUALIFIED" });
+    expect(await runCli(["test", "--profile", "quick", "--clean-env", "--format", "json"])).toBe(0);
+    expect(checkControl.calls).toBe(1);
+    expect(checkControl.args[0]?.[1]).toMatchObject({ signal: expect.any(AbortSignal), budgetMs: 60_000, taskEnvironment: expect.any(Object) });
+    expect(out.json()).toMatchObject({ outcome: "COMPLETE", reason_code: "CHECK_COMPLETE", budget_enforced: true });
   });
 
   it("never runs check for --plan", async () => {

@@ -346,13 +346,12 @@ describe("A07 test and security exits through the compiled CLI", { timeout: CASE
         const json = cli(cwd, ["test", ...input, "--format", "json"]);
         expect(json.status, json.stderr).toBe(4);
         const report = JSON.parse(json.stdout) as { profile: string; reason_text: string };
-        if (cwd !== inside || report.profile === "QUICK") {
-          // Nothing ran: QUICK has no qualified engine, and outside a repository check can't run.
+        if (cwd !== inside) {
+          // Outside a repository, check cannot run for any profile.
           expect(report).toMatchObject({
             outcome: "NOT_RUN",
             exit_code: 4,
-            // QUICK never looks for a repository, so its reason is the same everywhere.
-            reason_code: report.profile === "QUICK" ? "ENGINE_NOT_QUALIFIED" : "NO_REPOSITORY",
+            reason_code: "NO_REPOSITORY",
             executed_count: 0,
           });
           expect(report.reason_text).toContain(`required by the ${report.profile} profile did not run`);

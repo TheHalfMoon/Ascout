@@ -179,12 +179,21 @@ describe("ascout test over real repositories", { timeout: 180_000 }, () => {
     expect(existsSync(join(root, ".ascout", "runs", receiptPath![1]!, "receipt.json"))).toBe(true);
   });
 
-  it("exits 4 under DEEP when check passes, because DEEP's other engines never ran", async () => {
+  it("exits 4 under DEEP when check passes, failing closed on an exit-64 mutation shim or reporting REQUIRED_ENGINE_NOT_RUN when no diff mutant applies", async () => {
     const root = repository("pass");
     const result = await test(root, "--profile", "deep");
     expect(result.exit, result.stderr).toBe(4);
-    expect(result.report).toMatchObject({ outcome: "INCOMPLETE", reason_code: "REQUIRED_ENGINE_NOT_RUN" });
+    expect(result.report).toMatchObject({ outcome: "INCOMPLETE", reason_code: "EXTENDED_TEST_INCOMPLETE" });
+    expect(result.report.extended.mutation).toMatchObject({ status: "INCOMPLETE", reason_code: "MUTATION_BASELINE_FAILED" });
+    expect(result.report.not_run).toContainEqual(expect.objectContaining({ capability: "browser" }));
     expect(result.report.check.exit_code).toBe(0);
+
+    const noMutantRoot = repository("pass");
+    writeFileSync(join(noMutantRoot, "src", "used.js"), "export function used() { return 42; }\n");
+    const noMutantResult = await test(noMutantRoot, "--profile", "deep");
+    expect(noMutantResult.exit, noMutantResult.stderr).toBe(4);
+    expect(noMutantResult.report).toMatchObject({ outcome: "INCOMPLETE", reason_code: "REQUIRED_ENGINE_NOT_RUN" });
+    expect(noMutantResult.report.check.exit_code).toBe(0);
   });
 
   it("exits 1 under DEEP when the test fails, with the missing engines still listed", async () => {

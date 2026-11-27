@@ -107,7 +107,7 @@ describe("UA-P05-T09 additive test command", { timeout: 60_000 }, () => {
       adapter_strategy: "adapter-first",
       outcome: "NOT_RUN",
       exit_code: 4,
-      reason_code: "ENGINE_NOT_QUALIFIED",
+      reason_code: "NO_REPOSITORY",
       executed_count: 0,
     });
   });

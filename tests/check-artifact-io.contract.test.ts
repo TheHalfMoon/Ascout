@@ -15,9 +15,9 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { openManagedGeneratedArtifact } from "../src/check.js";
+import { GENERATED_ARTIFACT_CAP_BYTES, openManagedGeneratedArtifact } from "../src/check.js";
 
-const CAP_BYTES = 8 * 1024 * 1024;
+const CAP_BYTES = GENERATED_ARTIFACT_CAP_BYTES;
 
 describe("T051 managed generated-artifact I/O", () => {
   it("accepts an exact physical file inside the managed run directory", () => {
@@ -36,6 +36,8 @@ describe("T051 managed generated-artifact I/O", () => {
         // equality with an alternate host alias supplied by the caller.
         expect(handle.expectedPath).toBe(realpathSync(handle.expectedPath));
         expect(handle.readBounded().toString("utf8")).toBe("{}\n");
+        handle.replace(Buffer.from("updated\n", "utf8"));
+        expect(handle.readBounded().toString("utf8")).toBe("updated\n");
         expect(() => handle.assertStillBound()).not.toThrow();
       } finally {
         handle.close();
@@ -142,6 +144,7 @@ describe("T051 managed generated-artifact I/O", () => {
 
       const handle = openManagedGeneratedArtifact(runPath, "raw/test/vitest-results.json");
       try {
+        expect(() => handle.replace(Buffer.alloc(CAP_BYTES + 1))).toThrow("exceeds the evidence size budget");
         appendFileSync(artifact, Buffer.alloc(CAP_BYTES + 1));
         expect(() => handle.readBounded()).toThrow("exceeds the evidence size budget");
       } finally {
