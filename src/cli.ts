@@ -45,6 +45,10 @@ import { collectPrEvidenceV1 } from "./github/collect.js";
 import { runPrPublishMainV1 } from "./github/publish-run.js";
 import { runPrAiPublishMainV1, runPrAiReviewMainV1 } from "./github/pr-ai-review.js";
 import {
+  renderDeterministicReviewJsonV2,
+  renderDeterministicReviewTerminalV2,
+} from "./assurance/review/deterministic-review.js";
+import {
   computeDoctorV1,
   computeDelegatedExportV1,
   computeDelegatedIngestV1,
@@ -54,6 +58,7 @@ import {
   computeTestPlanV1,
   redactLocalPathFromError,
   renderDoctorTerminalV1,
+  type ReviewCommandOutputV2,
 } from "./command-functions.js";
 import { readLocalReviewConfigV1 } from "./assurance/review/local-review-provider.js";
 import { runLocalReviewV1 } from "./assurance/review/local-review-run.js";
@@ -107,6 +112,10 @@ const INGEST_FLAG = "--ingest";
 const REMOTE_MODEL_FLAG = "--remote-model";
 const DRY_RUN_FLAG = "--dry-run";
 const OUT_FLAG = "--out";
+const STAGED_FLAG = "--staged";
+const COMMIT_FLAG = "--commit";
+const BASE_FLAG = "--base";
+const HEAD_FLAG = "--head";
 const CHECK_FORMATS = ["json", "agent"] as const;
 const REVIEW_FORMATS = ["json", "terminal"] as const;
 const TEST_FORMATS = ["json", "terminal"] as const;
@@ -139,6 +148,10 @@ export interface CliInvocation {
   ingestPath?: string;
   remoteModel?: true;
   dryRun?: true;
+  staged?: true;
+  commit?: string;
+  base?: string;
+  head?: string;
   skipTests?: true;
   bundlePath?: string;
   prHead?: string;
@@ -212,6 +225,10 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
   let remoteModel = false;
   let dryRun = false;
   let outPath: string | undefined;
+  let staged = false;
+  let commit: string | undefined;
+  let base: string | undefined;
+  let head: string | undefined;
 
   if (commandToken === "pr-ai-review") {
     if (rest.length !== 0) throw new CliUsageError("ascout pr-ai-review takes no arguments; it reads the workflow's environment.");
@@ -464,6 +481,37 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
       continue;
     }
 
+    if (token === STAGED_FLAG) {
+      if (commandToken !== "review") {
+        throw new CliUsageError(`${STAGED_FLAG} is valid only with the review command.`);
+      }
+      if (staged) throw new CliUsageError(`${STAGED_FLAG} may be supplied only once.`);
+      staged = true;
+      continue;
+    }
+
+    if (token === COMMIT_FLAG || token === BASE_FLAG || token === HEAD_FLAG) {
+      if (commandToken !== "review") {
+        throw new CliUsageError(`${token} is valid only with the review command.`);
+      }
+      const value = rest[index + 1];
+      if (value === undefined || value === "" || value.startsWith("-")) {
+        throw new CliUsageError(`${token} requires a Git ref.`);
+      }
+      if (token === COMMIT_FLAG) {
+        if (commit !== undefined) throw new CliUsageError(`${COMMIT_FLAG} may be supplied only once.`);
+        commit = value;
+      } else if (token === BASE_FLAG) {
+        if (base !== undefined) throw new CliUsageError(`${BASE_FLAG} may be supplied only once.`);
+        base = value;
+      } else {
+        if (head !== undefined) throw new CliUsageError(`${HEAD_FLAG} may be supplied only once.`);
+        head = value;
+      }
+      index += 1;
+      continue;
+    }
+
     if (token === PLAN_FLAG) {
       if (commandToken !== "test") {
         throw new CliUsageError(`${PLAN_FLAG} is valid only with the test command.`);
@@ -497,6 +545,17 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
   if ([localModel, remoteModel, exportTaskPath !== undefined, ingestPath !== undefined].filter(Boolean).length > 1) {
     throw new CliUsageError(`${LOCAL_MODEL_FLAG}, ${REMOTE_MODEL_FLAG}, ${EXPORT_TASK_FLAG}, and ${INGEST_FLAG} can't be combined.`);
   }
+  if ([staged, commit !== undefined, base !== undefined].filter(Boolean).length > 1) {
+    throw new CliUsageError(`${STAGED_FLAG}, ${COMMIT_FLAG}, and ${BASE_FLAG} can't be combined.`);
+  }
+  if (head !== undefined && base === undefined) {
+    throw new CliUsageError(`${HEAD_FLAG} is valid only with ${BASE_FLAG}.`);
+  }
+  const hasExplicitScope = staged || commit !== undefined || base !== undefined;
+  const hasAltReviewMode = localModel || remoteModel || exportTaskPath !== undefined || ingestPath !== undefined;
+  if (hasExplicitScope && hasAltReviewMode) {
+    throw new CliUsageError(`${STAGED_FLAG}, ${COMMIT_FLAG}, and ${BASE_FLAG} apply to deterministic review only and can't be combined with model or delegated review flags.`);
+  }
   if (dryRun && !remoteModel) {
     throw new CliUsageError(`${DRY_RUN_FLAG} is valid only with ${REMOTE_MODEL_FLAG}.`);
   }
@@ -522,6 +581,10 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
     ...(remoteModel ? { remoteModel: true as const } : {}),
     ...(dryRun ? { dryRun: true as const } : {}),
     ...(outPath === undefined ? {} : { outPath }),
+    ...(staged ? { staged: true as const } : {}),
+    ...(commit === undefined ? {} : { commit }),
+    ...(base === undefined ? {} : { base }),
+    ...(head === undefined ? {} : { head }),
   };
 }
 
@@ -531,7 +594,7 @@ export function usageText(): string {
     "  ascout init",
     `  ascout doctor [${FORMAT_FLAG} json|terminal]`,
     `  ascout check [${ALLOW_CHANGED_COMMAND_SURFACE}] [${CLEAN_ENV_FLAG} | ${SANDBOX_FLAG}] [${PASS_ENV_FLAG} NAME]... [${FORMAT_FLAG} json|agent]`,
-    `  ascout review [${LOCAL_MODEL_FLAG} | ${REMOTE_MODEL_FLAG} [${DRY_RUN_FLAG}] | ${EXPORT_TASK_FLAG} <path> | ${INGEST_FLAG} <findings.json>] [${FORMAT_FLAG} json|terminal]`,
+    `  ascout review [${STAGED_FLAG} | ${COMMIT_FLAG} <ref> | ${BASE_FLAG} <ref> [${HEAD_FLAG} <ref>] | ${LOCAL_MODEL_FLAG} | ${REMOTE_MODEL_FLAG} [${DRY_RUN_FLAG}] | ${EXPORT_TASK_FLAG} <path> | ${INGEST_FLAG} <findings.json>] [${FORMAT_FLAG} json|terminal]`,
     `  ascout test [${PLAN_FLAG}] [${PROFILE_FLAG} quick|standard|deep|release] [${CLEAN_ENV_FLAG} | ${SANDBOX_FLAG}] [${PASS_ENV_FLAG} NAME]... [${FORMAT_FLAG} json|terminal]`,
     "  ascout pr-evidence [--skip-tests] [--pr-head <sha>] [--clean-env [--pass-env NAME]...]",
     "  ascout pr-publish <bundle>",
@@ -662,7 +725,15 @@ async function runInit(): Promise<number> {
     return OPERATIONAL_ERROR_EXIT_CODE;
   }
 }
-function writeReviewReport(report: ReviewReportV1, format: ReviewFormat): void {
+function writeReviewReport(report: ReviewCommandOutputV2, format: ReviewFormat): void {
+  if (report.kind === "deterministic_review") {
+    if (format === "json") {
+      process.stdout.write(renderDeterministicReviewJsonV2(report));
+    } else {
+      console.error(renderDeterministicReviewTerminalV2(report));
+    }
+    return;
+  }
   if (format === "json") {
     process.stdout.write(renderReviewJsonV1(report));
   } else {
@@ -676,8 +747,21 @@ export async function runReview(
   localModel = false,
   /** Tests only: where review-provider.json lives. The CLI itself never passes it. */
   testConfigHome?: string,
+  scopeOptions?: {
+    readonly staged?: boolean;
+    readonly commit?: string;
+    readonly base?: string;
+    readonly head?: string;
+  },
 ): Promise<number> {
-  const result = await computeReviewV1(repositoryRoot, { localModel, ...(testConfigHome === undefined ? {} : { configHome: testConfigHome }) });
+  const result = await computeReviewV1(repositoryRoot, {
+    localModel,
+    ...(testConfigHome === undefined ? {} : { configHome: testConfigHome }),
+    ...(scopeOptions?.staged === true ? { staged: true } : {}),
+    ...(scopeOptions?.commit === undefined ? {} : { commit: scopeOptions.commit }),
+    ...(scopeOptions?.base === undefined ? {} : { base: scopeOptions.base }),
+    ...(scopeOptions?.head === undefined ? {} : { head: scopeOptions.head }),
+  });
   if (result.kind === "error") {
     reportOperationalError(result.message);
     return result.exit_code;
@@ -975,7 +1059,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       if (invocation.exportTaskPath !== undefined) return runDelegatedExport(process.cwd(), invocation.exportTaskPath, reviewFormat);
       if (invocation.ingestPath !== undefined) return runDelegatedIngest(process.cwd(), invocation.ingestPath, reviewFormat);
       if (invocation.remoteModel === true) return await runRemoteReview(process.cwd(), invocation.dryRun === true, reviewFormat);
-      return await runReview(process.cwd(), reviewFormat, invocation.localModel === true);
+      return await runReview(process.cwd(), reviewFormat, invocation.localModel === true, undefined, {
+        ...(invocation.staged === true ? { staged: true } : {}),
+        ...(invocation.commit === undefined ? {} : { commit: invocation.commit }),
+        ...(invocation.base === undefined ? {} : { base: invocation.base }),
+        ...(invocation.head === undefined ? {} : { head: invocation.head }),
+      });
     }
     if (invocation.command === "test") {
       // parseCliArgs admits only json|terminal for the test command,

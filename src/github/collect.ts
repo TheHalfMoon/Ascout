@@ -54,6 +54,25 @@ async function defaultRunTestCheck(root: string, signal: AbortSignal, taskEnviro
   return { kind: "report", exit_code: result.report.exit_code, report: { exit_code: result.report.exit_code, outcome: result.report.outcome, reason_text: result.report.reason_text, failed_tasks: failed } };
 }
 
+export function extractDeterministicReviewPrFindingsV1(
+  report: { readonly findings?: readonly { readonly rule_id: string; readonly severity: string; readonly validation_status: string; readonly path: string; readonly line: number; readonly message: string }[] },
+): readonly PrFindingV1[] {
+  const out: PrFindingV1[] = [];
+  for (const finding of report.findings ?? []) {
+    if (finding.validation_status !== "VERIFIED") continue;
+    out.push({
+      check: "review",
+      path: finding.path,
+      start_line: finding.line,
+      end_line: finding.line,
+      severity: finding.severity === "high" ? "failure" : "warning",
+      title: `Review (${finding.rule_id})`,
+      message: finding.message.slice(0, 2000),
+    });
+  }
+  return out;
+}
+
 export async function collectPrEvidenceV1(options: CollectOptionsV1): Promise<PrEvidenceV1> {
   const signal = options.signal ?? new AbortController().signal;
   refuseUnsupportedRepository(options.root);
@@ -71,7 +90,12 @@ export async function collectPrEvidenceV1(options: CollectOptionsV1): Promise<Pr
   if (review.kind === "error") {
     checks.push(errorCheck("review", review.message));
   } else {
-    const report = review.report as { outcome?: string; reason_text?: string; records?: readonly { promotable: boolean; observation: { severity_hint: string; category_hint: string; body: string; location_hint: { path: string; start_line: number | null; end_line: number | null } | null } }[] };
+    const report = review.report as {
+      outcome?: string;
+      reason_text?: string;
+      records?: readonly { promotable: boolean; observation: { severity_hint: string; category_hint: string; body: string; location_hint: { path: string; start_line: number | null; end_line: number | null } | null } }[];
+      findings?: readonly { rule_id: string; severity: string; validation_status: string; path: string; line: number; message: string }[];
+    };
     checks.push(check("review", review.exit_code, report.outcome ?? "UNKNOWN", report.reason_text ?? "See the review report."));
     for (const record of report.records ?? []) {
       if (!record.promotable) continue;
@@ -86,6 +110,7 @@ export async function collectPrEvidenceV1(options: CollectOptionsV1): Promise<Pr
         message: observation.body.slice(0, 2000),
       });
     }
+    findings.push(...extractDeterministicReviewPrFindingsV1(report));
   }
 
   const security = await computeSecurityV1(options.root, options.gitleaksPath, signal);

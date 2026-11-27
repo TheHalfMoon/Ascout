@@ -156,6 +156,32 @@ describe("collecting evidence from a real repository", () => {
     const evidence = await collectPrEvidenceV1({ root: repo, gitleaksPath: null, runTests: false });
     expect(evidence.checks.find((check) => check.id === "test")).toMatchObject({ state: "INCOMPLETE", outcome: "NOT_RUN" });
   }, 120_000);
+
+  it("forwards only VERIFIED deterministic review findings with failure/warning severities", async () => {
+    const codeRepo = realpathSync(mkdtempSync(join(tmpdir(), "ascout-pr-det-")));
+    try {
+      const git = (...args: string[]) => expect(spawnSync("git", args, { cwd: codeRepo }).status).toBe(0);
+      git("init", "-q");
+      git("config", "user.name", "t");
+      git("config", "user.email", "t@example.invalid");
+      git("config", "commit.gpgsign", "false");
+      writeFileSync(join(codeRepo, "app.ts"), "export const ok = 1;\n");
+      git("add", ".");
+      git("commit", "-qm", "base");
+      writeFileSync(
+        join(codeRepo, "app.ts"),
+        "export function run(x: string): void {\n  eval(x);\n  try { ok(); } catch {}\n  debugger;\n}\n",
+      );
+      const evidence = await collectPrEvidenceV1({ root: codeRepo, gitleaksPath: null, runTests: false });
+      const reviewFindings = evidence.findings.filter((item) => item.check === "review");
+      expect(reviewFindings).toContainEqual(expect.objectContaining({ title: "Review (REV002)", severity: "failure", path: "app.ts", start_line: 2 }));
+      expect(reviewFindings).toContainEqual(expect.objectContaining({ title: "Review (REV004)", severity: "warning", path: "app.ts", start_line: 3 }));
+      expect(reviewFindings.some((item) => item.title.includes("REV008"))).toBe(false);
+      expect(validatePrEvidenceV1(JSON.stringify(evidence)).ok).toBe(true);
+    } finally {
+      rmSync(codeRepo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+  }, 120_000);
 });
 
 describe("the independent security review's findings", () => {

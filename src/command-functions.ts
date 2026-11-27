@@ -35,13 +35,16 @@ import {
 } from "./assurance/review/delegated-review.js";
 import {
   buildEmptyReviewScopeV1,
-  buildReviewAbsenceReportV1,
   buildReviewCommandReportV1,
   buildReviewDriftReportV1,
-  defaultUnavailableExecutionV1,
   type ReviewChangeV1,
   type ReviewReportV1,
 } from "./assurance/review/review-command.js";
+import {
+  runDeterministicReviewV2,
+  type DeterministicReviewReportV2,
+} from "./assurance/review/deterministic-review.js";
+import { collectDeterministicReviewScopeV2 } from "./assurance/review/git-review-scope.js";
 import {
   runSecurityAuditV1,
   type SecurityAuditReportV3,
@@ -127,60 +130,88 @@ export function collectReviewChanges(
 
 export interface ReviewOptionsV1 {
   readonly localModel?: boolean;
+  readonly staged?: boolean;
+  readonly commit?: string;
+  readonly base?: string;
+  readonly head?: string;
   readonly signal?: AbortSignal;
   /** Tests only: where review-provider.json lives. The CLI and MCP never set it. */
   readonly configHome?: string | undefined;
+}
+
+export type ReviewCommandOutputV2 = ReviewReportV1 | DeterministicReviewReportV2;
+
+function detectReviewSourceDrift(
+  repositoryRoot: string,
+  startState: ReturnType<typeof composeSourceState>,
+): ReturnType<typeof buildReviewDriftReportV1> | null {
+  const endState = composeSourceState(repositoryRoot);
+  if (endState.head_sha !== startState.head_sha || endState.tree_digest !== startState.tree_digest) {
+    return buildReviewDriftReportV1(startState.repository_id, startState, endState);
+  }
+  return null;
 }
 
 /** `ascout review`. Refuses an unsupported repository, as the CLI always has. */
 export async function computeReviewV1(
   repositoryRoot: string,
   options: ReviewOptionsV1 = {},
-): Promise<CommandResultV1<ReviewReportV1>> {
+): Promise<CommandResultV1<ReviewCommandOutputV2>> {
   try {
     refuseUnsupportedRepository(repositoryRoot);
     const sourceState = composeSourceState(repositoryRoot);
-    const comparison = readWorkingTreeComparison(repositoryRoot, sourceState.head_sha);
-    const changes = collectReviewChanges(repositoryRoot, sourceState.head_sha, comparison.changed_files);
-    const endState = composeSourceState(repositoryRoot);
-    if (endState.head_sha !== sourceState.head_sha || endState.tree_digest !== sourceState.tree_digest) {
-      const drift = buildReviewDriftReportV1(sourceState.repository_id, sourceState, endState);
-      return report(drift, drift.exit_code);
-    }
-    if (options.localModel === true && changes.length > 0) {
-      const secrets = selectedSecretValues(process.env, { recognized_names: [], configured_names: [], minimum_value_bytes: 8 });
-      const result = await runLocalReviewV1({
-        target_id: sourceState.repository_id,
-        head_sha: sourceState.head_sha,
-        config: readLocalReviewConfigV1(repositoryRoot, { configHome: options.configHome }),
-        changed_files: comparison.changed_files,
-        changes,
-        readText: (path, maxBytes) => readContainedWorktreeText(repositoryRoot, path, maxBytes),
-        redact: (text) => redactExactValues(text, secrets),
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
+    const isCommittedScope = options.commit !== undefined || options.base !== undefined;
+    let scope;
+    if (isCommittedScope || options.staged === true) {
+      scope = collectDeterministicReviewScopeV2(repositoryRoot, {
+        ...(options.staged === true ? { staged: true } : {}),
+        ...(options.commit === undefined ? {} : { commit: options.commit }),
+        ...(options.base === undefined ? {} : { base: options.base }),
+        ...(options.head === undefined ? {} : { head: options.head }),
       });
-      if (result.kind === "error") return failure(result.message);
-      // The model can take minutes; a source that changed meanwhile was not the source reviewed.
-      const afterState = composeSourceState(repositoryRoot);
-      if (afterState.head_sha !== sourceState.head_sha || afterState.tree_digest !== sourceState.tree_digest) {
-        const drift = buildReviewDriftReportV1(sourceState.repository_id, sourceState, afterState);
-        return report(drift, drift.exit_code);
+    } else {
+      const comparison = readWorkingTreeComparison(repositoryRoot, sourceState.head_sha);
+      if (options.localModel === true) {
+        const changes = collectReviewChanges(repositoryRoot, sourceState.head_sha, comparison.changed_files);
+        const driftBefore = detectReviewSourceDrift(repositoryRoot, sourceState);
+        if (driftBefore !== null) return report(driftBefore, driftBefore.exit_code);
+        if (changes.length > 0) {
+          const secrets = selectedSecretValues(process.env, { recognized_names: [], configured_names: [], minimum_value_bytes: 8 });
+          const result = await runLocalReviewV1({
+            target_id: sourceState.repository_id,
+            head_sha: sourceState.head_sha,
+            config: readLocalReviewConfigV1(repositoryRoot, { configHome: options.configHome }),
+            changed_files: comparison.changed_files,
+            changes,
+            readText: (path, maxBytes) => readContainedWorktreeText(repositoryRoot, path, maxBytes),
+            redact: (text) => redactExactValues(text, secrets),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+          });
+          if (result.kind === "error") return failure(result.message);
+          // The model can take minutes; a source that changed meanwhile was not the source reviewed.
+          const driftAfter = detectReviewSourceDrift(repositoryRoot, sourceState);
+          if (driftAfter !== null) return report(driftAfter, driftAfter.exit_code);
+          return report(result.report, result.report.exit_code);
+        }
       }
-      return report(result.report, result.report.exit_code);
+      scope = collectDeterministicReviewScopeV2(repositoryRoot, {
+        headSha: sourceState.head_sha,
+        workingTreeComparison: comparison,
+      });
     }
-    const files = changes.map((change) => change.path).sort();
-    const commandReport = buildReviewCommandReportV1(
-      files.length === 0
-        ? buildEmptyReviewScopeV1(sourceState.repository_id, sourceState.head_sha)
-        : buildReviewAbsenceReportV1(
-            sourceState.repository_id,
-            sourceState.head_sha,
-            defaultUnavailableExecutionV1(sourceState.head_sha, "profile:review-default", "capsule:review-default"),
-            [{ group_id: "group:working-tree", files }],
-          ),
-      changes,
-    );
-    return report(commandReport, commandReport.exit_code);
+    if (!isCommittedScope) {
+      const drift = detectReviewSourceDrift(repositoryRoot, sourceState);
+      if (drift !== null) return report(drift, drift.exit_code);
+    }
+    const detReport = runDeterministicReviewV2({
+      target_id: sourceState.repository_id,
+      head_sha: scope.head_sha,
+      scope_kind: scope.scope_kind,
+      base_ref: scope.base_ref,
+      head_ref: scope.head_ref,
+      files: scope.files,
+    });
+    return report(detReport, detReport.exit_code);
   } catch (error) {
     return failure(redactLocalPathFromError(error, repositoryRoot));
   }

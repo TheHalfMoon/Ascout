@@ -7,6 +7,26 @@ import type { AddressInfo } from "node:net";
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+const checkMock = vi.hoisted(() => ({
+  calls: 0,
+  driftOnCall: 0,
+}));
+
+vi.mock("../src/check.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/check.js")>();
+  return {
+    ...actual,
+    composeSourceState: (root: string) => {
+      checkMock.calls += 1;
+      const state = actual.composeSourceState(root);
+      if (checkMock.driftOnCall > 0 && checkMock.calls === checkMock.driftOnCall) {
+        return { ...state, tree_digest: "f".repeat(64) };
+      }
+      return state;
+    },
+  };
+});
+
 import { CliUsageError, parseCliArgs } from "../src/cli.js";
 import {
   computeDoctorV1,
@@ -38,7 +58,11 @@ beforeAll(() => {
 
 afterAll(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  checkMock.calls = 0;
+  checkMock.driftOnCall = 0;
+  vi.restoreAllMocks();
+});
 
 function silenceCheck(): () => string[] {
   const seen: string[] = [];
@@ -54,7 +78,7 @@ describe("command functions", () => {
   it("review returns the report and exit 4 for a changed tree, writing nothing", async () => {
     const seen = silenceCheck();
     const result = await computeReviewV1(repo);
-    expect(result).toMatchObject({ kind: "report", exit_code: 4, report: { kind: "absence", outcome: "NOT_RUN" } });
+    expect(result).toMatchObject({ kind: "report", exit_code: 4, report: { kind: "deterministic_review", outcome: "INCOMPLETE" } });
     expect(seen()).toEqual([]);
   }, 60_000);
 
@@ -64,6 +88,19 @@ describe("command functions", () => {
     expect(result).toMatchObject({ kind: "error", exit_code: 2 });
     if (result.kind === "error") expect(result.message).not.toContain(outside);
     expect(seen()).toEqual([]);
+  }, 60_000);
+
+  it("review detects source drift before local model execution and after deterministic collection", async () => {
+    silenceCheck();
+    checkMock.calls = 0;
+    checkMock.driftOnCall = 2;
+    const localDrift = await computeReviewV1(repo, { localModel: true });
+    expect(localDrift).toMatchObject({ kind: "report", exit_code: 3, report: { kind: "drift", outcome: "SOURCE_DRIFT" } });
+
+    checkMock.calls = 0;
+    checkMock.driftOnCall = 2;
+    const detDrift = await computeReviewV1(repo);
+    expect(detDrift).toMatchObject({ kind: "report", exit_code: 3, report: { kind: "drift", outcome: "SOURCE_DRIFT" } });
   }, 60_000);
 
   it("doctor returns a versioned JSON report and renders the same text as before", () => {

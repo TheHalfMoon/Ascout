@@ -224,7 +224,7 @@ describe("MCP tools against a real repository", () => {
     await s.waitFor(3);
     s.send(call(4, "ascout_security"));
     const [review, plan, doctor, security] = await s.waitFor(4);
-    expect(bodyOf(review!)).toMatchObject({ exit_code: 4, assurance: "INCOMPLETE", untrusted_repository_text: true, outcome: "NOT_RUN" });
+    expect(bodyOf(review!)).toMatchObject({ exit_code: 4, assurance: "INCOMPLETE", untrusted_repository_text: true, outcome: "INCOMPLETE" });
     expect(bodyOf(plan!)).toMatchObject({ exit_code: 0, assurance: "NONE" });
     expect(bodyOf(doctor!)).toMatchObject({ exit_code: 0, assurance: "NONE", report: { kind: "doctor" } });
     expect(bodyOf(security!)).toMatchObject({ exit_code: 4, assurance: "INCOMPLETE" });
