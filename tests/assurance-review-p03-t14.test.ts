@@ -17,7 +17,9 @@ import {
 import type { LocationValidationV1 } from "../src/assurance/review/location-validator.js";
 import type { RawReviewObservationV1 } from "../src/assurance/review/raw-observation.js";
 import { parseCliArgs, runCli, usageText } from "../src/cli.js";
+import { computeReviewV1 } from "../src/command-functions.js";
 import { GitIdentityError } from "../src/git.js";
+import { collectPrEvidenceV1 } from "../src/github/collect.js";
 
 const HEAD = "e".repeat(40);
 
@@ -249,7 +251,7 @@ describe("UA-P03-T14 review CLI", () => {
     const terminalOutput = terminalError.mock.calls
       .map((call) => String(call[0]))
       .join("\n");
-    expect(terminalOutput).toContain("NOT_RUN");
+    expect(terminalOutput).toContain("INCOMPLETE");
     expect(terminalOutput).toContain("a.txt");
 
     const stdout = vi
@@ -267,12 +269,12 @@ describe("UA-P03-T14 review CLI", () => {
       readonly absence?: { readonly outcome: string };
       readonly reasons?: readonly string[];
     };
-    expect(parsed.kind).toBe("absence");
-    expect(parsed.absence?.outcome ?? parsed.outcome).toBe("NOT_RUN");
+    expect(parsed.kind).toBe("deterministic_review");
+    expect(parsed.outcome).toBe("INCOMPLETE");
     expect(parsed).toMatchObject({
       exit_code: 4,
-      reason_code: "ENGINE_NOT_EXECUTED",
-      executed_count: 0,
+      reason_code: "EMPTY_OR_UNREVIEWED_SCOPE",
+      executed_count: 1,
       considered: "working_tree_and_index_only",
     });
     expect(jsonText).toContain("a.txt");
@@ -315,6 +317,15 @@ describe("UA-P03-T14 review CLI", () => {
     expect(terminal).toContain("outcome: SOURCE_DRIFT");
     expect(terminal).toContain(`start: head ${start?.head_sha}, tree ${start?.tree_digest}`);
     expect(terminal).toContain(`end: head ${start?.head_sha}, tree ${"f".repeat(64)}`);
+
+    // Staged review, local-model pre-run check, and PR evidence collection also report drift cleanly.
+    sourceControl.calls = 0;
+    expect(await computeReviewV1(root, { staged: true })).toMatchObject({ kind: "report", exit_code: 3 });
+    sourceControl.calls = 0;
+    expect(await computeReviewV1(root, { localModel: true })).toMatchObject({ kind: "report", exit_code: 3 });
+    sourceControl.calls = 0;
+    const prDrift = await collectPrEvidenceV1({ root, gitleaksPath: null, runTests: false });
+    expect(prDrift.checks.find((check) => check.id === "review")?.state).toBe("SOURCE_DRIFT");
   }, 60_000);
 
   it("reports HEAD movement as drift even when the tree digest is unchanged", async () => {

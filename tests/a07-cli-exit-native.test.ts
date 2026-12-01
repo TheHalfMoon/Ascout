@@ -85,6 +85,7 @@ interface ReviewJson {
   readonly considered: string;
   readonly comparison: { readonly kind: string; readonly base_ref: string };
   readonly reasons?: readonly string[];
+  readonly limitations?: readonly string[];
   readonly absence?: {
     readonly complete: boolean;
     readonly reasons: readonly string[];
@@ -102,22 +103,22 @@ function expectReview(root: string): ReviewJson {
   expect(json.status, json.stderr).toBe(4);
   const report = JSON.parse(json.stdout) as ReviewJson;
   expect(report).toMatchObject({
-    outcome: "NOT_RUN",
+    kind: "deterministic_review",
+    outcome: "INCOMPLETE",
     exit_code: 4,
-    reason_code: "ENGINE_NOT_EXECUTED",
-    executed_count: 0,
+    executed_count: 1,
     considered: "working_tree_and_index_only",
   });
   expect(report.comparison.kind).toBe("working_tree_vs_head");
   const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
   expect(report.comparison.base_ref).toBe(head);
   expect(report.reason_text).toContain(SCOPE_STATEMENT);
-  expect(report.absence?.reasons ?? report.reasons).toContain(SCOPE_STATEMENT);
+  expect((report.limitations ?? []).some((item) => item.includes(SCOPE_STATEMENT))).toBe(true);
 
   const terminal = cli(root, ["review"]);
   expect(terminal.status).toBe(4);
   expect(terminal.stdout).toBe("");
-  expect(terminal.stderr).toContain("NOT_RUN");
+  expect(terminal.stderr).toContain("INCOMPLETE");
   expect(terminal.stderr).toContain(SCOPE_STATEMENT);
   expect(terminal.stderr).toContain("exit code: 4");
   expect(terminal.stderr).toContain("considered: working_tree_and_index_only");
@@ -169,14 +170,13 @@ describe("A07 review exits through the compiled CLI", { timeout: CASE_TIMEOUT_MS
   it("exits 4 on a clean tree, including with unpushed commits and ignored-only changes", () => {
     const root = repository();
     const clean = expectReview(root);
-    expect(clean.kind).toBe("empty");
+    expect(clean.kind).toBe("deterministic_review");
     expect(clean.unreviewed_changes).toEqual([]);
-    expect(clean.reasons?.join(" ")).not.toContain("no changed files");
-    expect(clean.reasons).toContain("the working tree matches HEAD, apart from .ascout/");
+    expect(clean.reason_text).not.toContain("no changed files");
 
     writeFileSync(join(root, "a.txt"), "committed\n");
     git(root, "commit", "-qam", "unreviewed work");
-    expect(expectReview(root).kind).toBe("empty");
+    expect(expectReview(root).unreviewed_changes).toEqual([]);
 
     writeFileSync(join(root, "ignored.txt"), "ignored\n");
     expect(expectReview(root).unreviewed_changes).toEqual([]);
@@ -188,7 +188,7 @@ describe("A07 review exits through the compiled CLI", { timeout: CASE_TIMEOUT_MS
     git(root, "commit", "-qam", "unreviewed work");
     writeFileSync(join(root, "a.txt"), "changed\n");
     const report = expectReview(root);
-    expect(report.absence?.complete).toBe(false);
+    expect(report.outcome).toBe("INCOMPLETE");
     expect(changedPaths(report)).toEqual(["a.txt"]);
   });
 
@@ -198,12 +198,11 @@ describe("A07 review exits through the compiled CLI", { timeout: CASE_TIMEOUT_MS
     unlinkSync(join(mixed, "b.txt"));
     const mixedReport = expectReview(mixed);
     expect([...changedPaths(mixedReport)].sort()).toEqual(["a.txt", "b.txt"]);
-    expect([...(mixedReport.absence?.unreviewed_files ?? [])].sort()).toEqual(["a.txt", "b.txt"]);
 
     const onlyDeleted = repository();
     unlinkSync(join(onlyDeleted, "b.txt"));
     const deletedReport = expectReview(onlyDeleted);
-    expect(deletedReport.kind).toBe("absence");
+    expect(deletedReport.kind).toBe("deterministic_review");
     expect(deletedReport.unreviewed_changes).toEqual([{ path: "b.txt", change_kind: "deleted" }]);
   });
 
@@ -253,7 +252,7 @@ describe("A07 review exits through the compiled CLI", { timeout: CASE_TIMEOUT_MS
     git(restored, "add", "a.txt");
     writeFileSync(join(restored, "a.txt"), "base\n");
     const restoredReport = expectReview(restored);
-    expect(restoredReport.kind).toBe("absence");
+    expect(restoredReport.kind).toBe("deterministic_review");
     expect(changedPaths(restoredReport)).toContain("a.txt");
 
     const removed = repository();
