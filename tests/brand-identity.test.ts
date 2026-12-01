@@ -75,7 +75,7 @@ function run(cwd: string, args: readonly string[], input?: string): string {
 const COMMANDS: readonly (readonly string[])[] = [
   [], ["--help"], ["nope"], ["review"], ["review", "--format", "json"], ["review", "--bogus"],
   ["test", "--plan"], ["test", "--plan", "--format", "json"], ["test", "--profile", "quick", "--format", "json"],
-  ["security"], ["security", "--format", "json"], ["doctor"], ["doctor", "--format", "json"], ["mcp", "--x"],
+  ["security"], ["security", "--format", "json"], ["doctor"], ["doctor", "--format", "json"], ["browser"], ["mcp", "--x"],
   ["pr-evidence", "--skip-tests"], ["pr-evidence", "--bogus"], ["pr-publish"],
 ];
 
