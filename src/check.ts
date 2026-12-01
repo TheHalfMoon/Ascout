@@ -258,6 +258,7 @@ const MAX_CONFIG_BYTES = 1024 * 1024;
 const DEFAULT_TASK_TIMEOUT_MS = 600_000;
 const DEFAULT_TERMINATION_GRACE_MS = 5_000;
 const TASK_CAPTURE_CAP_BYTES = 8 * 1024 * 1024;
+export const GENERATED_ARTIFACT_CAP_BYTES = 32 * 1024 * 1024;
 /** A changed source file larger than this is treated as unreadable, so its uncovered lines stay unresolved. */
 const CHANGED_SOURCE_READ_CAP_BYTES = 8 * 1024 * 1024;
 const MIN_SECRET_VALUE_BYTES = 8;
@@ -286,6 +287,11 @@ export interface CheckRunOptions {
    * for one run only, never from repository configuration.
    */
   readonly taskSandbox?: CheckTaskSandboxV1;
+  /**
+   * Optional per-run wall-clock budget override in milliseconds (e.g. from `ascout test --profile`).
+   * Combined with `config.budgetMs` via `Math.min` so neither can relax the stricter cap.
+   */
+  readonly budgetMs?: number;
   /**
    * Prepares a task sandbox strictly under `.ascout/run.lock` and disposes it before the lock is
    * released, preventing concurrent sandboxed runs from interfering with shared ACL/ledger state.
@@ -852,16 +858,13 @@ function assertSafeManagedDescriptor(info: BigIntStats): void {
   }
 }
 
-function readBoundedDescriptor(fd: number): Buffer {
-  const buffer = Buffer.alloc(TASK_CAPTURE_CAP_BYTES + 1);
+function readBoundedDescriptor(fd: number, expectedBytes: number): Buffer {
+  const buffer = Buffer.alloc(expectedBytes + 1);
   let offset = 0;
   while (offset < buffer.length) {
     const bytesRead = readSync(fd, buffer, offset, buffer.length - offset, offset);
     if (bytesRead === 0) break;
     offset += bytesRead;
-  }
-  if (offset > TASK_CAPTURE_CAP_BYTES) {
-    throw new Error("Vitest generated artifact exceeds the evidence size budget.");
   }
   return buffer.subarray(0, offset);
 }
@@ -991,10 +994,10 @@ export function openManagedGeneratedArtifact(
 
   const readBounded = (): Buffer => {
     const before = descriptorInfo();
-    if (before.size > BigInt(TASK_CAPTURE_CAP_BYTES)) {
+    if (before.size > BigInt(GENERATED_ARTIFACT_CAP_BYTES)) {
       throw new Error("Vitest generated artifact exceeds the evidence size budget.");
     }
-    const bytes = readBoundedDescriptor(fd);
+    const bytes = readBoundedDescriptor(fd, Number(before.size));
     const after = descriptorInfo();
     if (
       !samePhysicalFile(before, after) ||
@@ -1009,7 +1012,7 @@ export function openManagedGeneratedArtifact(
   };
 
   const replaceContents = (contents: Buffer): void => {
-    if (contents.byteLength > TASK_CAPTURE_CAP_BYTES) {
+    if (contents.byteLength > GENERATED_ARTIFACT_CAP_BYTES) {
       throw new Error("Vitest generated artifact exceeds the evidence size budget.");
     }
     descriptorInfo();
@@ -2051,7 +2054,11 @@ async function runCheckWithinCancellation(
     try {
       const runStartedMs = Date.now();
       const runStartedAt = new Date(runStartedMs).toISOString();
-      const runDeadlineMsValue = typeof config.budgetMs === "number" ? runStartedMs + config.budgetMs : undefined;
+      const activeBudgets = [config.budgetMs, options.budgetMs].filter(
+        (value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1,
+      );
+      const runDeadlineMsValue =
+        activeBudgets.length > 0 ? runStartedMs + Math.min(...activeBudgets) : undefined;
       const gitComparison = readWorkingTreeComparison(root, sourceStart.head_sha);
       const comparison: ComparisonV1 = {
         kind: gitComparison.kind,

@@ -65,11 +65,11 @@ import { runLocalReviewV1 } from "./assurance/review/local-review-run.js";
 import { redactExactValues, selectedSecretValues } from "./redact.js";
 import {
   buildTestNotRunReportV2,
-  profileRunsCheckV1,
   renderTestRunTerminalV1,
   testRunResultFromReceiptV1,
   type TestRunReportV2,
 } from "./assurance/test/test-run-command.js";
+import { runExtendedTestProfileEnginesV1 } from "./assurance/test/extended-runners.js";
 import {
   renderSecurityAuditTerminalV1,
   runSecurityAuditV1,
@@ -88,7 +88,7 @@ import {
   type EvidenceSubcommandV1,
   type ReportCommandOptionsV1,
 } from "./evidence/cli-command.js";
-import type { TestProfile } from "./assurance/test/profile-policy.js";
+import { getTestProfilePolicyV1, type TestProfile } from "./assurance/test/profile-policy.js";
 
 const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
 const ALLOW_CHANGED_COMMAND_SURFACE = "--allow-changed-command-surface";
@@ -848,9 +848,6 @@ async function runTest(
     }
     return report.exit_code;
   };
-  if (!profileRunsCheckV1(profile)) {
-    return writeReport(buildTestNotRunReportV2(profile, "ENGINE_NOT_QUALIFIED"), null);
-  }
   // Outside a repository, or without a working directory, nothing is bound to test (A07). A Git
   // failure inside a repository is an error instead, and the catch in runCli makes it exit 2.
   let root: string;
@@ -864,27 +861,43 @@ async function runTest(
   }
   readRepositoryPrefix(root);
   refuseUnsupportedRepository(root);
-  const sandboxed = await runWithOptionalTaskSandbox(
-    useSandbox,
-    "test",
-    root,
-    (prepareTaskSandbox) => withRunCancellation((signal) => runCheck(root, {
+  const policy = getTestProfilePolicyV1(profile);
+  const budgetMs = Number(policy.budgets.max_wall_time_ms);
+  const startedAtMs = Date.now();
+  return await withRunCancellation(async (signal) => {
+    const sandboxed = await runWithOptionalTaskSandbox(
+      useSandbox,
+      "test",
+      root,
+      (prepareTaskSandbox) => runCheck(root, {
+        signal,
+        budgetMs,
+        ...buildCheckContainmentOptions(taskEnvironment, prepareTaskSandbox),
+      }),
+      undefined,
+      passEnv,
+    );
+    if (!sandboxed.ok) return OPERATIONAL_ERROR_EXIT_CODE;
+    logTaskContainmentNotice(sandboxed.notice, taskEnvironment !== undefined);
+    const outcome = sandboxed.value;
+    const extended = await runExtendedTestProfileEnginesV1(root, profile, outcome.receipt, {
+      budgetMs,
+      startedAtMs,
+      useSandbox,
+      ...(taskEnvironment === undefined ? {} : { taskEnvironment }),
       signal,
-      ...buildCheckContainmentOptions(taskEnvironment, prepareTaskSandbox),
-    })),
-    undefined,
-    passEnv,
-  );
-  if (!sandboxed.ok) return OPERATIONAL_ERROR_EXIT_CODE;
-  logTaskContainmentNotice(sandboxed.notice, taskEnvironment !== undefined);
-  const outcome = sandboxed.value;
-  const result = testRunResultFromReceiptV1(profile, outcome.receipt);
-  if (result.kind === "error") {
-    // Exit 2 keeps stdout empty (A07); the check receipt stays in its run directory.
-    reportOperationalError(result.message);
-    return OPERATIONAL_ERROR_EXIT_CODE;
-  }
-  return writeReport(result.report, outcome.terminalSummary);
+    });
+    const result = testRunResultFromReceiptV1(profile, outcome.receipt, {
+      ...(extended === undefined ? {} : { extended }),
+      wallTimeElapsedMs: Date.now() - startedAtMs,
+    });
+    if (result.kind === "error") {
+      // Exit 2 keeps stdout empty (A07); the check receipt stays in its run directory.
+      reportOperationalError(result.message);
+      return OPERATIONAL_ERROR_EXIT_CODE;
+    }
+    return writeReport(result.report, outcome.terminalSummary);
+  });
 }
 
 export async function runWithOptionalTaskSandbox<T>(
