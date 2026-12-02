@@ -88,9 +88,14 @@ import {
   type EvidenceSubcommandV1,
   type ReportCommandOptionsV1,
 } from "./evidence/cli-command.js";
+import {
+  parseBrowserCliArgsV1,
+  runBrowserCommandV1,
+  type BrowserCommandOptionsV1,
+} from "./browser/cli-command.js";
 import { getTestProfilePolicyV1, type TestProfile } from "./assurance/test/profile-policy.js";
 
-const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
+const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "browser", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
 const ALLOW_CHANGED_COMMAND_SURFACE = "--allow-changed-command-surface";
 const CLEAN_ENV_FLAG = "--clean-env";
 const SANDBOX_FLAG = "--sandbox";
@@ -157,6 +162,7 @@ export interface CliInvocation {
   prHead?: string;
   evidenceSubcommand?: EvidenceSubcommandV1;
   reportOptions?: ReportCommandOptionsV1;
+  browserOptions?: BrowserCommandOptionsV1;
   outPath?: string;
 }
 
@@ -294,6 +300,17 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
         command: "report",
         allowChangedCommandSurface: false,
         reportOptions: parseReportArgsV1(rest),
+      };
+    } catch (error) {
+      throw new CliUsageError((error as Error).message);
+    }
+  }
+  if (commandToken === "browser") {
+    try {
+      return {
+        command: "browser",
+        allowChangedCommandSurface: false,
+        browserOptions: parseBrowserCliArgsV1(rest),
       };
     } catch (error) {
       throw new CliUsageError((error as Error).message);
@@ -601,6 +618,7 @@ export function usageText(): string {
     "  ascout pr-ai-review",
     "  ascout pr-ai-publish <artifact>",
     `  ascout security [${FORMAT_FLAG} json|terminal|sarif] [${OUT_FLAG} <path>]`,
+    `  ascout browser [--config <path>] [--url <origin>] [--allow-remote-origin] [--record] [${FORMAT_FLAG} json|terminal]`,
     "  ascout evidence <list|show|verify|diff|export|prune|record> [options]",
     `  ascout report [--id <id>] [${FORMAT_FLAG} terminal|json|markdown] [--out <path>]`,
     "  ascout mcp",
@@ -1100,6 +1118,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
     if (invocation.command === "report") {
       return runReportCommandV1(process.cwd(), invocation.reportOptions!, {
+        writeStdout: (text) => { process.stdout.write(text); },
+        writeStderr: (text) => { process.stderr.write(text); },
+      });
+    }
+    if (invocation.command === "browser") {
+      return await runBrowserCommandV1(process.cwd(), invocation.browserOptions!, {
         writeStdout: (text) => { process.stdout.write(text); },
         writeStderr: (text) => { process.stderr.write(text); },
       });

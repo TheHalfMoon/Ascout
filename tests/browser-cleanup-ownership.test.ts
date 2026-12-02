@@ -5,7 +5,7 @@ import { launchPlaywrightSession } from "../src/browser/playwright-adapter.js";
 // Synthetic handles prove public lifetime/error contracts, not native browser qualification.
 const fake = vi.hoisted(() => ({
   page: { on: vi.fn(), url: vi.fn() },
-  context: { newPage: vi.fn(), close: vi.fn(), route: vi.fn() },
+  context: { newPage: vi.fn(), close: vi.fn(), route: vi.fn(), routeWebSocket: vi.fn(), request: { fetch: vi.fn() } },
   browser: { version: vi.fn(), newContext: vi.fn(), close: vi.fn(), isConnected: vi.fn() },
   launch: vi.fn(),
 }));
@@ -46,6 +46,7 @@ beforeEach(() => {
   fake.context.newPage.mockResolvedValue(fake.page);
   // The adapter installs its origin guard on every context.
   fake.context.route.mockResolvedValue(undefined);
+  fake.context.routeWebSocket.mockResolvedValue(undefined);
   fake.context.close.mockResolvedValue(undefined);
   fake.browser.close.mockResolvedValue(undefined);
   fake.launch.mockResolvedValue(fake.browser);
@@ -163,8 +164,9 @@ describe("browser cleanup ownership through the public runtime", () => {
       fake.browser.close.mockReturnValue(gate.promise);
       const startup = observe(launch().then(() => undefined));
       try {
-        await advance();
-        expect(fake.browser.close).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => {
+          expect(fake.browser.close).toHaveBeenCalledTimes(1);
+        });
         expect(startup.state.settled).toBe(false);
       } finally { gate.resolve(); }
       expect(await startup.outcome).toEqual({ status: "rejected", reason: error });

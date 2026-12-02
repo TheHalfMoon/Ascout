@@ -118,7 +118,7 @@ export interface PlaywrightRuntime {
   dispose(): Promise<void>;
 }
 
-function loadedPlaywrightVersion(): unknown {
+export function loadedPlaywrightVersion(): unknown {
   const metadata = require("playwright/package.json") as {
     readonly version?: unknown;
   };
@@ -139,8 +139,10 @@ export function assertPinnedPlaywrightVersion(actual: unknown): void {
  * one: that downloads hundreds of megabytes, can run apt through sudo on Linux, and blocks the
  * event loop for minutes, so it is an explicit developer step, as CI already does.
  */
-export function ensureChromiumInstalled(): string {
-  const executablePath = chromiumOrThrowV1(playwright).executablePath();
+export function ensureChromiumInstalled(
+  loadedPw: typeof import("playwright") | null = playwright,
+): string {
+  const executablePath = chromiumOrThrowV1(loadedPw).executablePath();
   if (!existsSync(executablePath)) {
     throw new Error(
       `Chromium for Playwright ${PINNED_PLAYWRIGHT_VERSION} is not installed; install it with \`npx playwright install chromium\``,
@@ -218,16 +220,157 @@ export function resolveNavigateTarget(
   return resolved.href;
 }
 
-/** True for an http(s) URL outside the session origin, which the context refuses to load. */
+/**
+ * Default-deny origin guard: returns true (blocked) for every URL outside the session origin.
+ * Allows only `about:blank`, `data:`, same-origin `blob:`, same-origin `http:`/`https:`, and
+ * matching-scheme same-host `ws:`/`wss:`. Every other scheme (including `file:`, `ftp:`,
+ * `javascript:`, and cross-origin `blob:`/`ws:`) is treated as off-origin and refused.
+ */
 export function isOffOriginRequest(application_origin: string, url: string): boolean {
+  if (url === "about:blank") return false;
   let parsed: URL;
+  let app: URL;
   try {
     parsed = new URL(url);
+    app = new URL(application_origin);
   } catch {
     return true;
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  return parsed.origin !== new URL(application_origin).origin;
+  if (app.protocol !== "http:" && app.protocol !== "https:") return true;
+  if (parsed.protocol === "data:") return false;
+  if (parsed.protocol === "blob:") {
+    let inner: URL;
+    try {
+      inner = new URL(parsed.pathname);
+    } catch {
+      return true;
+    }
+    return inner.origin !== app.origin;
+  }
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    return parsed.origin !== app.origin;
+  }
+  if (parsed.protocol === "ws:" || parsed.protocol === "wss:") {
+    const expectedWsProtocol = app.protocol === "https:" ? "wss:" : "ws:";
+    return parsed.protocol !== expectedWsProtocol || parsed.host !== app.host;
+  }
+  return true;
+}
+
+const MAX_ORIGIN_GUARD_REDIRECTS = 10;
+const HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const STRIP_ON_GET_REDIRECT_HEADERS = new Set([
+  "content-encoding",
+  "content-language",
+  "content-length",
+  "content-location",
+  "content-type",
+]);
+
+function stripEntityHeadersForGetRedirect(headers: Record<string, string>): Record<string, string> {
+  const filtered: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!STRIP_ON_GET_REDIRECT_HEADERS.has(k.toLowerCase())) {
+      filtered[k] = v;
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Installs Playwright HTTP/HTTPS route and WebSocket route interception so neither subresources,
+ * server-side HTTP 30x redirects, Service Workers, nor WebSocket connections can leave `applicationOrigin`.
+ * Terminal responses are fulfilled directly without issuing synthetic redirects back to Chromium,
+ * preventing `redirectedFrom()` route bypasses (TOCTOU) and duplicate stateful/POST fetches.
+ */
+export async function installContextOriginGuardV1(
+  context: Pick<BrowserContext, "route" | "routeWebSocket" | "request">,
+  applicationOrigin: string,
+  onBlocked?: (url: string) => void,
+  onNavigationResolved?: (requestedUrl: string, finalUrl: string) => void,
+): Promise<void> {
+  await context.route("**/*", async (route) => {
+    const request = route.request();
+    const url = request.url();
+    if (isOffOriginRequest(applicationOrigin, url)) {
+      onBlocked?.(url);
+      await route.abort("blockedbyclient");
+      return;
+    }
+    if ((!url.startsWith("http:") && !url.startsWith("https:")) || typeof route.fetch !== "function") {
+      await route.continue();
+      return;
+    }
+    let currentUrl = url;
+    let downgradedToGet = false;
+    let currentMethod = request.method().toUpperCase();
+    for (let hops = 0; ; hops += 1) {
+      let res;
+      try {
+        res = downgradedToGet
+          ? await context.request.fetch(currentUrl, {
+              method: "GET",
+              headers: stripEntityHeadersForGetRedirect(request.headers()),
+              maxRedirects: 0,
+            })
+          : await route.fetch({
+              url: currentUrl,
+              maxRedirects: 0,
+            });
+      } catch {
+        await route.abort("failed");
+        return;
+      }
+      const status = res.status();
+      const loc = HTTP_REDIRECT_STATUSES.has(status) ? res.headers().location : undefined;
+      if (loc === undefined) {
+        if (request.isNavigationRequest()) {
+          onNavigationResolved?.(url, currentUrl);
+        }
+        await route.fulfill({ response: res });
+        return;
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(loc, currentUrl).href;
+      } catch {
+        await res.dispose();
+        onBlocked?.(loc);
+        await route.abort("blockedbyclient");
+        return;
+      }
+      await res.dispose();
+      if (
+        (!nextUrl.startsWith("http:") && !nextUrl.startsWith("https:")) ||
+        isOffOriginRequest(applicationOrigin, nextUrl)
+      ) {
+        onBlocked?.(nextUrl);
+        await route.abort("blockedbyclient");
+        return;
+      }
+      if (hops >= MAX_ORIGIN_GUARD_REDIRECTS) {
+        await route.abort("failed");
+        return;
+      }
+      if (
+        (status === 303 && currentMethod !== "GET" && currentMethod !== "HEAD") ||
+        ((status === 301 || status === 302) && currentMethod === "POST")
+      ) {
+        downgradedToGet = true;
+        currentMethod = "GET";
+      }
+      currentUrl = nextUrl;
+    }
+  });
+  await context.routeWebSocket(/.*/, async (ws) => {
+    const url = ws.url();
+    if (isOffOriginRequest(applicationOrigin, url)) {
+      onBlocked?.(url);
+      await ws.close({ code: 1008, reason: "blockedbyclient" });
+      return;
+    }
+    ws.connectToServer();
+  });
 }
 
 const CONSOLE_CLEAN_STATEMENTS = new Set([
@@ -319,13 +462,9 @@ export async function launchPlaywrightSession(
   const consoleErrors: string[] = [];
   try {
     browser_version = browser.version();
-    context = await browser.newContext();
-    // Redirects and subresources included: nothing outside the session origin loads.
-    await context.route("**/*", (route) =>
-      isOffOriginRequest(session.application_origin, route.request().url())
-        ? route.abort("blockedbyclient")
-        : route.continue(),
-    );
+    context = await browser.newContext({ serviceWorkers: "block" });
+    // Redirects, subresources, and WebSockets included: nothing outside the session origin loads.
+    await installContextOriginGuardV1(context, session.application_origin);
     page = await context.newPage();
     page.on("console", (message) => {
       if (message.type() === "error") {

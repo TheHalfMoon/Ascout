@@ -72,7 +72,7 @@ describe("UA-P06-T14 ascout security (with deterministic engine and exits from A
     }
     const lines = usageText().split("\n");
     expect(lines.filter(line => line.includes("ascout security"))).toEqual(["  ascout security [--format json|terminal|sarif] [--out <path>]"]);
-    expect(lines.at(-5)).toBe("  ascout security [--format json|terminal|sarif] [--out <path>]");
+    expect(lines.at(-6)).toBe("  ascout security [--format json|terminal|sarif] [--out <path>]");
     expect(lines.at(-2)).toBe("  ascout mcp");
     expect(lines.at(-1)).toBe("  ascout --help | --version");
   });
