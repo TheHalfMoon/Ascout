@@ -98,9 +98,19 @@ import {
   runRuntimeCommandV1,
   type RuntimeCommandOptionsV1,
 } from "./runtime/cli-command.js";
+import {
+  parseVerifyCliArgsV1,
+  runVerifyCommandV1,
+  type VerifyCommandOptionsV1,
+} from "./assurance/verify/cli-command.js";
+import {
+  parseReleaseCliArgsV1,
+  runReleaseCommandV1,
+  type ReleaseCommandOptionsV1,
+} from "./quality/release-command.js";
 import { getTestProfilePolicyV1, type TestProfile } from "./assurance/test/profile-policy.js";
 
-const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "browser", "runtime", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
+const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "browser", "runtime", "verify", "release", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
 const ALLOW_CHANGED_COMMAND_SURFACE = "--allow-changed-command-surface";
 const CLEAN_ENV_FLAG = "--clean-env";
 const SANDBOX_FLAG = "--sandbox";
@@ -169,6 +179,8 @@ export interface CliInvocation {
   reportOptions?: ReportCommandOptionsV1;
   browserOptions?: BrowserCommandOptionsV1;
   runtimeOptions?: RuntimeCommandOptionsV1;
+  verifyOptions?: VerifyCommandOptionsV1;
+  releaseOptions?: ReleaseCommandOptionsV1;
   outPath?: string;
 }
 
@@ -328,6 +340,28 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
         command: "runtime",
         allowChangedCommandSurface: false,
         runtimeOptions: parseRuntimeCliArgsV1(rest),
+      };
+    } catch (error) {
+      throw new CliUsageError((error as Error).message);
+    }
+  }
+  if (commandToken === "verify") {
+    try {
+      return {
+        command: "verify",
+        allowChangedCommandSurface: false,
+        verifyOptions: parseVerifyCliArgsV1(rest),
+      };
+    } catch (error) {
+      throw new CliUsageError((error as Error).message);
+    }
+  }
+  if (commandToken === "release") {
+    try {
+      return {
+        command: "release",
+        allowChangedCommandSurface: false,
+        releaseOptions: parseReleaseCliArgsV1(rest),
       };
     } catch (error) {
       throw new CliUsageError((error as Error).message);
@@ -637,6 +671,8 @@ export function usageText(): string {
     `  ascout security [${FORMAT_FLAG} json|terminal|sarif] [${OUT_FLAG} <path>]`,
     `  ascout browser [--config <path>] [--url <origin>] [--allow-remote-origin] [--record] [${FORMAT_FLAG} json|terminal]`,
     `  ascout runtime [--config <path>] [${ALLOW_CHANGED_COMMAND_SURFACE}] [${CLEAN_ENV_FLAG}] [${PASS_ENV_FLAG} NAME]... [--record] [${FORMAT_FLAG} json|terminal]`,
+    `  ascout verify --claims <path> [--record] [${FORMAT_FLAG} json|terminal]`,
+    `  ascout release [--require <domain>]... [--record] [${FORMAT_FLAG} json|terminal]`,
     "  ascout evidence <list|show|verify|diff|export|prune|record> [options]",
     `  ascout report [--id <id>] [${FORMAT_FLAG} terminal|json|markdown] [--out <path>]`,
     "  ascout mcp",
@@ -1162,6 +1198,26 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           { signal },
         ),
       );
+    }
+    if (invocation.command === "verify") {
+      if (!looksInsideGitWorkTreeV1(process.cwd())) {
+        console.error("ascout verify: must run inside a Git repository root.");
+        return OPERATIONAL_ERROR_EXIT_CODE;
+      }
+      return await runVerifyCommandV1(process.cwd(), invocation.verifyOptions!, {
+        writeStdout: (text) => { process.stdout.write(text); },
+        writeStderr: (text) => { process.stderr.write(text); },
+      });
+    }
+    if (invocation.command === "release") {
+      if (!looksInsideGitWorkTreeV1(process.cwd())) {
+        console.error("ascout release: must run inside a Git repository root.");
+        return OPERATIONAL_ERROR_EXIT_CODE;
+      }
+      return await runReleaseCommandV1(process.cwd(), invocation.releaseOptions!, {
+        writeStdout: (text) => { process.stdout.write(text); },
+        writeStderr: (text) => { process.stderr.write(text); },
+      });
     }
     if (invocation.command === "security") {
       const gitleaksPath = configuredGitleaksPathV1();

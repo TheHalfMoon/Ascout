@@ -117,6 +117,8 @@ describe("UA-P06-T16 P6 qualification: section 11 hard-zero invariants", () => {
       "  ascout security [--format json|terminal|sarif] [--out <path>]",
       "  ascout browser [--config <path>] [--url <origin>] [--allow-remote-origin] [--record] [--format json|terminal]",
       "  ascout runtime [--config <path>] [--allow-changed-command-surface] [--clean-env] [--pass-env NAME]... [--record] [--format json|terminal]",
+      "  ascout verify --claims <path> [--record] [--format json|terminal]",
+      "  ascout release [--require <domain>]... [--record] [--format json|terminal]",
       "  ascout evidence <list|show|verify|diff|export|prune|record> [options]",
       "  ascout report [--id <id>] [--format terminal|json|markdown] [--out <path>]",
       "  ascout mcp",
