@@ -1,27 +1,23 @@
-Last updated: 2026-11-27 Asia/Riyadh · Branch: main
+Last updated: 2026-12-02 Asia/Riyadh · Branch: main (via PR 11)
 
-## Master Execution Program (2026-11-27, Amendment A10)
+## Master Execution Program (Amendment A10)
 
-On 2026-11-27, under the founder's written Master Execution Directive ("ASCOUT — MASTER EXECUTION DIRECTIVE"), Amendment A10 (Constitution `1.6.0`, drafted by an AI agent under the founder's written directive and not line-inspected by the founder; record: `docs/governance/A10_MASTER_EXECUTION_DIRECTIVE_2026-11-27.md`) authorizes autonomous engineering across all 13 Ascout capability domains. Obsolete M1/M2/UA-P06 implementation freezes and historical frontier-exhaustion records (Issues #296 "Frontier assessment - no further canonical work currently justifiable", #628 "Founder decision packet: FD8-B", and #634 "UA-P07 authorization ledger — Deep Security Audit orchestration") are superseded by this directive while preserving all security, evidence, fail-closed, A07, exact-head CI, A09 independent-review, and A09 clause 6 founder-reserved gates.
+On 2026-11-27, under the founder's written Master Execution Directive ("ASCOUT — MASTER EXECUTION DIRECTIVE"), Amendment A10 (Constitution `1.6.0`, drafted by an AI agent under the founder's written directive and not line-inspected by the founder; record: `docs/governance/A10_MASTER_EXECUTION_DIRECTIVE_2026-11-27.md`) authorized autonomous engineering across all 13 Ascout capability domains. Obsolete M1/M2/UA-P06 implementation freezes and historical frontier-exhaustion records (Issues #296, #628, #634) are superseded while preserving all security, evidence, fail-closed, A07, exact-head CI, 100% V8 diff coverage, A09 independent-review, and A09 clause 6 founder-reserved gates. No human read these heads; independent AI review is not human R1.
 
 ### Live Execution Registry
 
 | Unit | Scope | Status |
 | --- | --- | --- |
-| PR #791 | macOS `sandbox-exec` task sandbox (unwired research) | **Merged** (`fed9134`) |
-| PR #792 | Windows AppContainer task sandbox (unwired research) | **In progress** (fixing loopback `ECONNRESET` in test server) |
-| PR 0 | Amendment A10 & governance simplification | **Under A09 review** |
-| PR 1 | Core hardening & Git #591 race elimination | **Queued** |
-| PR 2 | Unified `CheckTaskSandboxV1` lifecycle + Linux/macOS wiring + `test --sandbox` | **Queued** |
-| PR 3 | Windows AppContainer pipe/realpath & A09 wiring | **Queued** |
-| PR 4 | Ascout Evidence (CAS `.ascout/objects/sha256/`, integrity verify, diff, export) | **Queued** |
-| PR 5 | Ascout Review (deterministic review engine, scoped ranges, remove donor leak) | **Queued** |
-| PR 6 | Ascout Security (deterministic deep security audit + clean SARIF, remove donor leak) | **Queued** |
-| PR 7 | Ascout Test (profiles, budgets, diff-scoped mutation, property/fuzz, contract) | **Queued** |
-| PR 8a/8b | Ascout Browser (real Chromium journeys/assertions) & Ascout Runtime (process/HTTP) | **Queued** |
-| PR 9 | Ascout Verify (agent claim verification) & Ascout Release (read-only readiness verdict) | **Queued** |
-| PR 10 | Ascout Connect (`serve` optional authenticated loopback API + zero-option read-only MCP) & Ascout Studio UI | **Queued** |
-| PR 11 | Ascout Benchmark (reproducible offline evaluation) & final qualification | **Queued** |
+| PR 0–PR 3 (#795, #797, #796, #799) | Amendment A10, core Git #591 hardening, cross-platform T1 sandboxes (`bwrap`, `sandbox-exec`, AppContainer) | **Merged** |
+| PR 4 (#798) | Ascout Evidence (CAS `.ascout/objects/sha256/`, tamper detection, `evidence`, `report`) | **Merged** |
+| PR 5 (#801) | Ascout Review (deterministic REV001–REV008 across `--staged`, `--commit`, `--base/--head`) | **Merged** |
+| PR 6 (#800) | Ascout Security (SEC001–SEC014 deep static audit, SARIF 2.1.0, `--out`) | **Merged** |
+| PR 7 (#802) | Ascout Test (wall-time budgets, diff-scoped mutation, property/fuzz, contract, perf/recovery) | **Merged** |
+| PR 8a (#803) | Ascout Browser (`ascout browser` live Playwright Chromium, off-origin default-deny, visual PNG diff, CAS) | **Merged** |
+| PR 8b (#804) | Ascout Runtime (`ascout runtime` contained execution, loopback HTTP probing, restart check) | **Merged** |
+| PR 9 (#805) | Ascout Verify (A10 Clause 3 claim verifier) & Ascout Release (scoreless residual-risk gate) | **Merged** |
+| PR 10 (#806) | Ascout Studio (`ascout serve` loopback UI/API) & read-only `ascout_evidence`/`ascout_release` MCP tools | **Merged** |
+| PR 11 (`feat/ascout-benchmark-qualification`) | Ascout Benchmark (`ascout benchmark` 5-track offline evaluation), Capability Acceptance Matrix, final docs | **Final qualification (PR 11)** |
 
 ## Where Ascout stands (v0.3.2 baseline)
 

@@ -267,6 +267,7 @@ describe("UA-P03-T15 exact-head phase qualification sentinel", () => {
         "  ascout verify --claims <path> [--record] [--format json|terminal]",
         "  ascout release [--require <domain>]... [--record] [--format json|terminal]",
         "  ascout serve [--host 127.0.0.1] [--port <port>] [--allow-exec]",
+        "  ascout benchmark [--out <path>] [--record] [--format terminal|json|markdown]",
         "  ascout evidence <list|show|verify|diff|export|prune|record> [options]",
         "  ascout report [--id <id>] [--format terminal|json|markdown] [--out <path>]",
         "  ascout mcp",
