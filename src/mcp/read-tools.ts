@@ -1,19 +1,31 @@
 import { lstatSync, opendirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative, isAbsolute, sep } from "node:path";
 
+import { sanitizeAssuranceErrorV1 } from "../assurance/verify/claim-verifier.js";
 import { composeSourceState } from "../check.js";
-import type { CommandResultV1 } from "../command-functions.js";
+import { type CommandResultV1 } from "../command-functions.js";
+import { canonicalRepositoryRoot } from "../discovery.js";
+import {
+  listEvidenceManifestsV1,
+  verifyEvidenceV1,
+  type EvidenceManifestV1,
+} from "../evidence/manifest.js";
 import { DEFAULT_POLICY_PATH } from "../github/policy.js";
 import { loadPrPolicyV1 } from "../github/publish.js";
+import { refuseUnsupportedRepository } from "../git.js";
+import {
+  evaluateReleaseReadinessV1,
+  type ReleaseReadinessReportV1,
+} from "../quality/release-command.js";
 import { validateReceiptJsonSchema } from "../receipt/json.js";
 import { validateReceiptSemantics, type ReceiptV1, type SourceStateV1 } from "../receipt/model.js";
 import { parseManifest } from "../run.js";
 
 /**
- * E11a (specs/017-unified-assurance/E11_SAFE_MCP_EXPANSION_DESIGN.md): two read-only MCP tools.
+ * Read-only MCP tools (`ascout_policy`, `ascout_last_check`, `ascout_evidence`, `ascout_release`).
  * They run no repository code (only the hardened Git that ascout_review already uses), write
- * nothing, take no arguments, and their assurance is always NONE: they describe configuration and
- * records, never verification.
+ * nothing, take no arguments, and their assurance is always NONE: they describe configuration,
+ * stored CAS evidence, and records, never re-executing verification.
  */
 
 const NO_ANSWER = "the publisher reads the team policy from the default branch, not this working tree";
@@ -244,4 +256,87 @@ export function computeLastCheckToolV1(root: string, now: () => SourceStateV1 = 
     recorded_state_matches_now: matches,
     recorded_state_reason: why,
   });
+}
+
+export interface EvidenceToolReportV1 {
+  readonly schema_version: 1;
+  readonly kind: "evidence_summary";
+  readonly state: "none" | "found" | "refused";
+  readonly reason: string | null;
+  readonly integrity_status: "INCOMPLETE" | "CONTENT_INTEGRITY_VERIFIED" | "TAMPERED" | null;
+  readonly manifests: readonly EvidenceManifestV1[];
+  readonly corrupt_files: readonly string[];
+}
+
+function hasBlockedEvidenceDir(root: string): {
+  readonly blocked: boolean;
+  readonly ascout: boolean | null;
+  readonly evDir: boolean | null;
+} {
+  const ascout = isRealDirectory(join(root, ".ascout"));
+  const evDir = isRealDirectory(join(root, ".ascout", "evidence"));
+  const objDir = isRealDirectory(join(root, ".ascout", "objects"));
+  const shaObjDir = isRealDirectory(join(root, ".ascout", "objects", "sha256"));
+  return {
+    blocked: ascout === false || evDir === false || objDir === false || shaObjDir === false,
+    ascout,
+    evDir,
+  };
+}
+
+/** `ascout_evidence`: read-only ledger of CAS evidence manifests and local SHA-256 integrity. */
+export function computeEvidenceToolV1(root: string): CommandResultV1<EvidenceToolReportV1> {
+  const evResult = (partial: Omit<EvidenceToolReportV1, "schema_version" | "kind">): CommandResultV1<EvidenceToolReportV1> => ({
+    kind: "report",
+    exit_code: 0,
+    report: Object.freeze({ schema_version: 1, kind: "evidence_summary", ...partial }),
+  });
+  const dirs = hasBlockedEvidenceDir(root);
+  if (dirs.blocked) {
+    return evResult({
+      state: "refused",
+      reason: "the evidence directory is not a real directory",
+      integrity_status: null,
+      manifests: Object.freeze([]),
+      corrupt_files: Object.freeze([]),
+    });
+  }
+  try {
+    const canonical = canonicalRepositoryRoot(root);
+    refuseUnsupportedRepository(canonical);
+    if (dirs.ascout === null || dirs.evDir === null) {
+      return evResult({
+        state: "none",
+        reason: "no evidence has been recorded here",
+        integrity_status: null,
+        manifests: Object.freeze([]),
+        corrupt_files: Object.freeze([]),
+      });
+    }
+    const listed = listEvidenceManifestsV1(canonical);
+    const integrity = verifyEvidenceV1(canonical, "all");
+    return evResult({
+      state: "found",
+      reason: null,
+      integrity_status: integrity.status,
+      manifests: Object.freeze(listed.manifests),
+      corrupt_files: Object.freeze(listed.corrupt_files),
+    });
+  } catch (error) {
+    return { kind: "error", exit_code: 2, message: sanitizeAssuranceErrorV1(error, root) };
+  }
+}
+
+/** `ascout_release`: read-only release readiness evaluation across stored CAS evidence (record=false). */
+export async function computeReleaseToolV1(root: string): Promise<CommandResultV1<ReleaseReadinessReportV1>> {
+  const dirs = hasBlockedEvidenceDir(root);
+  if (dirs.blocked) {
+    return { kind: "error", exit_code: 2, message: "the evidence directory is not a real directory" };
+  }
+  try {
+    const report = await evaluateReleaseReadinessV1(root, { record: false });
+    return { kind: "report", exit_code: report.exit_code, report };
+  } catch (error) {
+    return { kind: "error", exit_code: 2, message: sanitizeAssuranceErrorV1(error, root) };
+  }
 }
