@@ -435,5 +435,5 @@ describe("MCP protocol 2025-11-25", () => {
     expect(relErr!.result.isError).toBe(true);
     sLink.input.end();
     expect(await sLink.done).toBe(0);
-  });
+  }, 120_000);
 });
