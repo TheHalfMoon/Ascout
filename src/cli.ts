@@ -113,9 +113,14 @@ import {
   runServeCommandV1,
   type ServeCommandOptionsV1,
 } from "./serve/cli-command.js";
+import {
+  parseBenchmarkCliArgsV1,
+  runBenchmarkCommandV1,
+  type BenchmarkCommandOptionsV1,
+} from "./benchmark/cli-command.js";
 import { getTestProfilePolicyV1, type TestProfile } from "./assurance/test/profile-policy.js";
 
-const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "browser", "runtime", "verify", "release", "serve", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
+const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "browser", "runtime", "verify", "release", "serve", "benchmark", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
 const ALLOW_CHANGED_COMMAND_SURFACE = "--allow-changed-command-surface";
 const CLEAN_ENV_FLAG = "--clean-env";
 const SANDBOX_FLAG = "--sandbox";
@@ -187,6 +192,7 @@ export interface CliInvocation {
   verifyOptions?: VerifyCommandOptionsV1;
   releaseOptions?: ReleaseCommandOptionsV1;
   serveOptions?: ServeCommandOptionsV1;
+  benchmarkOptions?: BenchmarkCommandOptionsV1;
   outPath?: string;
 }
 
@@ -379,6 +385,17 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
         command: "serve",
         allowChangedCommandSurface: false,
         serveOptions: parseServeCliArgsV1(rest),
+      };
+    } catch (error) {
+      throw new CliUsageError((error as Error).message);
+    }
+  }
+  if (commandToken === "benchmark") {
+    try {
+      return {
+        command: "benchmark",
+        allowChangedCommandSurface: false,
+        benchmarkOptions: parseBenchmarkCliArgsV1(rest),
       };
     } catch (error) {
       throw new CliUsageError((error as Error).message);
@@ -691,6 +708,7 @@ export function usageText(): string {
     `  ascout verify --claims <path> [--record] [${FORMAT_FLAG} json|terminal]`,
     `  ascout release [--require <domain>]... [--record] [${FORMAT_FLAG} json|terminal]`,
     "  ascout serve [--host 127.0.0.1] [--port <port>] [--allow-exec]",
+    `  ascout benchmark [--out <path>] [--record] [--format terminal|json|markdown]`,
     "  ascout evidence <list|show|verify|diff|export|prune|record> [options]",
     `  ascout report [--id <id>] [${FORMAT_FLAG} terminal|json|markdown] [--out <path>]`,
     "  ascout mcp",
@@ -1246,6 +1264,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           { signal },
         ),
       );
+    }
+    if (invocation.command === "benchmark") {
+      return await runBenchmarkCommandV1(process.cwd(), invocation.benchmarkOptions!, {
+        writeStdout: (text) => { process.stdout.write(text); },
+        writeStderr: (text) => { process.stderr.write(text); },
+      });
     }
     if (invocation.command === "security") {
       const gitleaksPath = configuredGitleaksPathV1();
