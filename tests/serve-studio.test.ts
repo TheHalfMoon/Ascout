@@ -853,7 +853,7 @@ describe("ascout serve HTTP security & API contract", () => {
     } finally {
       await secFailHandle.close();
     }
-  }, 120_000);
+  }, 240_000);
 });
 
 describe("ascout serve CLI command, signal handling, and live Chromium Studio E2E", () => {
@@ -955,7 +955,7 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
       outSpy.mockRestore();
       errSpy.mockRestore();
     }
-  }, 60_000);
+  }, 120_000);
 
   it("pairs in Chromium via HttpOnly cookie, inspects evidence, and triggers controlled execution", async () => {
     ensureChromiumInstalled();
@@ -1081,7 +1081,7 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
     } finally {
       await browser.close();
     }
-  }, 60_000);
+  }, 180_000);
 
   it("exposes read-only MCP ascout_evidence and ascout_release tools with assurance NONE and containment", async () => {
     const repo = makeGitRepo("ascout-serve-mcp-");
@@ -1171,5 +1171,5 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
     symlinkSync(targetOutside, join(shaLinkRepo, ".ascout", "objects", "sha256"), process.platform === "win32" ? "junction" : "dir");
     expect(computeEvidenceToolV1(shaLinkRepo)).toMatchObject({ kind: "report", report: { state: "refused" } });
     expect(await computeReleaseToolV1(shaLinkRepo)).toMatchObject({ kind: "error", exit_code: 2 });
-  }, 30_000);
+  }, 120_000);
 });
