@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -62,14 +62,14 @@ let repo: string;
 beforeAll(() => { repo = makeRepo("repo"); });
 
 describe("MCP protocol and bounds", () => {
-  it("M-15 (amended by E11a): lists exactly six tools, each with an empty, closed input schema", async () => {
+  it("M-15 (amended by E11a / Serve): lists exactly eight tools, each with an empty, closed input schema", async () => {
     const s = session(repo);
     s.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
     s.send({ jsonrpc: "2.0", method: "notifications/initialized" });
     s.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     const [init, list] = await s.waitFor(2);
     expect(init!.result).toMatchObject({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "ascout" } });
-    expect(list!.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["ascout_review", "ascout_security", "ascout_doctor", "ascout_test_plan", "ascout_policy", "ascout_last_check"]);
+    expect(list!.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["ascout_review", "ascout_security", "ascout_doctor", "ascout_test_plan", "ascout_policy", "ascout_last_check", "ascout_evidence", "ascout_release"]);
     for (const tool of list!.result.tools) expect(tool.inputSchema).toEqual({ type: "object", properties: {}, additionalProperties: false });
     s.input.end();
     expect(await s.done).toBe(0);
@@ -287,7 +287,7 @@ describe("launch", () => {
   });
 
   it("M-10: the server and command modules import no network module", () => {
-    for (const file of ["src/mcp/server.ts", "src/command-functions.ts"]) {
+    for (const file of ["src/mcp/server.ts", "src/mcp/read-tools.ts", "src/command-functions.ts"]) {
       const source = readFileSync(join(PROJECT_ROOT, file), "utf8");
       expect(source).not.toMatch(/from\s+"node:(net|http|https|http2|dgram|tls)"/u);
     }
@@ -400,5 +400,40 @@ describe("MCP protocol 2025-11-25", () => {
     const [, refused] = await s.waitFor(2);
     expect(refused!.error).toMatchObject({ code: -32602 });
     s.input.end();
+  });
+
+  it("exposes read-only ascout_evidence and ascout_release with assurance NONE and symlink refusal", async () => {
+    const emptyRepo = makeRepo("ev-empty");
+    const s = session(emptyRepo);
+    s.send(init("2025-11-25"));
+    await s.waitFor(1);
+    s.send(call(2, "ascout_evidence"));
+    const [, evReply] = await s.waitFor(2);
+    s.send(call(3, "ascout_release"));
+    const [, , relReply] = await s.waitFor(3);
+    expect(evReply!.result.isError).toBe(false);
+    expect(bodyOf(evReply!)).toMatchObject({ assurance: "NONE", exit_code: 0, report: { state: "none" } });
+    expect(relReply!.result.isError).toBe(false);
+    expect(bodyOf(relReply!)).toMatchObject({ assurance: "NONE", exit_code: 4, report: { verdict: "INCOMPLETE" } });
+    expect(existsSync(join(emptyRepo, ".ascout", "evidence"))).toBe(false);
+    s.input.end();
+    expect(await s.done).toBe(0);
+
+    const linkRepo = makeRepo("ev-symlink");
+    const targetDir = join(scratch, "outside-ev");
+    mkdirSync(targetDir, { recursive: true });
+    mkdirSync(join(linkRepo, ".ascout"), { recursive: true });
+    symlinkSync(targetDir, join(linkRepo, ".ascout", "evidence"), process.platform === "win32" ? "junction" : "dir");
+    const sLink = session(linkRepo);
+    sLink.send(init("2025-11-25"));
+    await sLink.waitFor(1);
+    sLink.send(call(2, "ascout_evidence"));
+    const [, evRefused] = await sLink.waitFor(2);
+    sLink.send(call(3, "ascout_release"));
+    const [, , relErr] = await sLink.waitFor(3);
+    expect(bodyOf(evRefused!)).toMatchObject({ assurance: "NONE", report: { state: "refused" } });
+    expect(relErr!.result.isError).toBe(true);
+    sLink.input.end();
+    expect(await sLink.done).toBe(0);
   });
 });
