@@ -93,9 +93,14 @@ import {
   runBrowserCommandV1,
   type BrowserCommandOptionsV1,
 } from "./browser/cli-command.js";
+import {
+  parseRuntimeCliArgsV1,
+  runRuntimeCommandV1,
+  type RuntimeCommandOptionsV1,
+} from "./runtime/cli-command.js";
 import { getTestProfilePolicyV1, type TestProfile } from "./assurance/test/profile-policy.js";
 
-const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "browser", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
+const COMMANDS = ["init", "doctor", "check", "review", "test", "security", "browser", "runtime", "evidence", "report", "mcp", "pr-evidence", "pr-publish", "pr-ai-review", "pr-ai-publish"] as const;
 const ALLOW_CHANGED_COMMAND_SURFACE = "--allow-changed-command-surface";
 const CLEAN_ENV_FLAG = "--clean-env";
 const SANDBOX_FLAG = "--sandbox";
@@ -163,6 +168,7 @@ export interface CliInvocation {
   evidenceSubcommand?: EvidenceSubcommandV1;
   reportOptions?: ReportCommandOptionsV1;
   browserOptions?: BrowserCommandOptionsV1;
+  runtimeOptions?: RuntimeCommandOptionsV1;
   outPath?: string;
 }
 
@@ -311,6 +317,17 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
         command: "browser",
         allowChangedCommandSurface: false,
         browserOptions: parseBrowserCliArgsV1(rest),
+      };
+    } catch (error) {
+      throw new CliUsageError((error as Error).message);
+    }
+  }
+  if (commandToken === "runtime") {
+    try {
+      return {
+        command: "runtime",
+        allowChangedCommandSurface: false,
+        runtimeOptions: parseRuntimeCliArgsV1(rest),
       };
     } catch (error) {
       throw new CliUsageError((error as Error).message);
@@ -619,6 +636,7 @@ export function usageText(): string {
     "  ascout pr-ai-publish <artifact>",
     `  ascout security [${FORMAT_FLAG} json|terminal|sarif] [${OUT_FLAG} <path>]`,
     `  ascout browser [--config <path>] [--url <origin>] [--allow-remote-origin] [--record] [${FORMAT_FLAG} json|terminal]`,
+    `  ascout runtime [--config <path>] [${ALLOW_CHANGED_COMMAND_SURFACE}] [${CLEAN_ENV_FLAG}] [${PASS_ENV_FLAG} NAME]... [--record] [${FORMAT_FLAG} json|terminal]`,
     "  ascout evidence <list|show|verify|diff|export|prune|record> [options]",
     `  ascout report [--id <id>] [${FORMAT_FLAG} terminal|json|markdown] [--out <path>]`,
     "  ascout mcp",
@@ -1127,6 +1145,23 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         writeStdout: (text) => { process.stdout.write(text); },
         writeStderr: (text) => { process.stderr.write(text); },
       });
+    }
+    if (invocation.command === "runtime") {
+      if (!looksInsideGitWorkTreeV1(process.cwd())) {
+        console.error("ascout runtime: must run inside a Git repository root.");
+        return OPERATIONAL_ERROR_EXIT_CODE;
+      }
+      return await withRunCancellation((signal) =>
+        runRuntimeCommandV1(
+          process.cwd(),
+          invocation.runtimeOptions!,
+          {
+            writeStdout: (text) => { process.stdout.write(text); },
+            writeStderr: (text) => { process.stderr.write(text); },
+          },
+          { signal },
+        ),
+      );
     }
     if (invocation.command === "security") {
       const gitleaksPath = configuredGitleaksPathV1();
