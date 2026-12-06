@@ -28,13 +28,14 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
-const {
+  const {
   openContainedRegularFile,
   readContainedWorktreeText,
   readGitHeadState,
   readTreeDigestV1,
   readUntrackedIgnoredPaths,
   readWorkingTreeComparison,
+  resolveTrackedCandidatePath,
   worktreeMatchesCommitV1,
 } = await import("../src/git.js");
 
@@ -317,6 +318,47 @@ describe("Issue #591 in-process worktree hashing and diffing (zero worktree-read
       expect(readTreeDigestV1(root).unstaged_changed_count).toBeGreaterThan(0);
       const typeCmp = readWorkingTreeComparison(root, latestHead);
       expect(typeCmp.changed_files.find((item) => item.path === "sym-base")?.line_semantics).toBe("binary_or_non_line");
+    } else {
+      // Windows NTFS directory junctions expose symlink/reparse behavior without elevated privileges.
+      mkdirSync(join(root, "real-dir"), { recursive: true });
+      writeFileSync(join(root, "real-dir", "leaf.txt"), "leaf\n");
+      git(root, ["add", "real-dir/leaf.txt"]);
+      git(root, ["commit", "-q", "-m", "real-dir"]);
+      const beforeJunction = git(root, ["rev-parse", "HEAD"]).trim();
+      rmSync(join(root, "real-dir"), { recursive: true, force: true });
+
+      mkdirSync(join(root, "alt-dir"), { recursive: true });
+      writeFileSync(join(root, "alt-dir", "leaf.txt"), "leaf\n");
+      symlinkSync(join(root, "alt-dir"), join(root, "real-dir"), "junction");
+      expect(readTreeDigestV1(root).unstaged_changed_count).toBe(0);
+
+      const outsideTarget = mkdtempSync(join(tmpdir(), "ascout-junc-out-"));
+      roots.push(outsideTarget);
+      rmSync(join(root, "real-dir"), { recursive: true, force: true });
+      symlinkSync(outsideTarget, join(root, "real-dir"), "junction");
+      expect(() => readTreeDigestV1(root)).toThrow("resolves outside repository root");
+
+      const danglingTarget = join(outsideTarget, "vanished");
+      mkdirSync(danglingTarget);
+      rmSync(join(root, "real-dir"), { recursive: true, force: true });
+      symlinkSync(danglingTarget, join(root, "real-dir"), "junction");
+      rmSync(danglingTarget, { recursive: true, force: true });
+      expect(() => readTreeDigestV1(root)).toThrow("unable to resolve tree-digest parent path");
+
+      rmSync(join(root, "real-dir"), { recursive: true, force: true });
+      git(root, ["reset", "-q", "--hard", beforeJunction]);
+
+      // Tracked entry replaced by junction & untracked junction cover readSymlinkTargetAt on Windows.
+      unlinkSync(join(root, "f0.txt"));
+      symlinkSync(join(root, "alt-dir"), join(root, "f0.txt"), "junction");
+      symlinkSync(join(root, "alt-dir"), join(root, "untracked-j"), "junction");
+      rewrite = (args) => (args.includes("--others") ? { stdout: Buffer.from("untracked-j\0"), status: 0 } : null);
+      expect(readTreeDigestV1(root).unstaged_changed_count).toBeGreaterThan(0);
+      rewrite = null;
+      rmSync(join(root, "f0.txt"), { recursive: true, force: true });
+      rmSync(join(root, "untracked-j"), { recursive: true, force: true });
+      rmSync(join(root, "alt-dir"), { recursive: true, force: true });
+      git(root, ["reset", "-q", "--hard", beforeJunction]);
     }
   }, 120_000);
 
@@ -374,6 +416,21 @@ describe("Issue #591 in-process worktree hashing and diffing (zero worktree-read
     git(root, ["commit", "-q", "-m", "filter-attr"]);
     expect(() => readTreeDigestV1(root)).toThrow("has a Git filter attribute");
     git(root, ["reset", "-q", "--hard", head.head_sha]);
+
+    // Stream chunking on a tracked >64 KiB file and missing-parent failures for tracked/untracked helpers.
+    const bigTracked = `${"tracked-line\n".repeat(6000)}tail`;
+    writeFileSync(join(root, "big-tracked.txt"), bigTracked);
+    git(root, ["add", "big-tracked.txt"]);
+    git(root, ["commit", "-q", "-m", "big-tracked"]);
+    const bigHead = git(root, ["rev-parse", "HEAD"]).trim();
+    expect(readTreeDigestV1(root).unstaged_changed_count).toBe(0);
+    expect(resolveTrackedCandidatePath(root, "missing-dir/file.txt")).toBeNull();
+
+    // Missing parent dir in untracked ls-files output fails closed in both digest and comparison.
+    rewrite = (args) => args.includes("--others") ? { stdout: Buffer.from("ghost-parent/extra.txt\0"), status: 0 } : null;
+    expect(() => readTreeDigestV1(root)).toThrow("unable to read untracked tree-digest entry");
+    expect(() => readWorkingTreeComparison(root, bigHead)).toThrow("unable to inspect untracked diff entry");
+    rewrite = null;
 
     // Unmerged index conflict (stage !== 0) makes worktreeMatchesCommitV1 return false.
     git(root, ["checkout", "-q", "-b", "branch-a"]);

@@ -13,10 +13,10 @@
     {
       "path": "review-sidecars.py",
       "original_sha256": "5375dc9a2b844f121024bf84852aa956709115db3a0afd12a0b9184c0ccaa554",
-      "published_sha256": "5375dc9a2b844f121024bf84852aa956709115db3a0afd12a0b9184c0ccaa554",
-      "bytes": 1841,
-      "transformed": false
+      "published_sha256": "81492bac1b3aa27daecdc99e45dea15e24314306a810b6f0ffbf2c7c0d148fcf",
+      "bytes": 3221,
+      "transformed": true
     }
   ],
-  "notice": "Finalized fresh combined integrated/publication/privacy review, no findings; frozen28-member packet unchanged. Same OpenAI lineage is role separation, not provider-independent certification. Actual final-head setup/matrix/inner Self/eligibility and canonical/closing remote gates remain. Original adverse outcomes/UNKNOWN causes/E00/release blockers retained; no source/deadline/admission/UA-P07 or policy waiver."
+  "notice": "Finalized fresh combined integrated/publication/privacy review, no findings; frozen28-member packet unchanged. Same OpenAI lineage is role separation, not provider-independent certification. Actual final-head setup/matrix/inner Self/eligibility and canonical/closing remote gates remain. Original adverse outcomes/UNKNOWN causes/E00/release blockers retained; no source/deadline/admission/UA-P07 or policy waiver. Post-audit security fix (SEC001): removed dynamic AST exec/compile loading and non-optimized assert checks from review-sidecars script(s); frozen ZIP and review JSON payloads remain unchanged."
 }

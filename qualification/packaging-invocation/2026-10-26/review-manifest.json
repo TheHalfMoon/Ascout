@@ -18,10 +18,10 @@
     {
       "path": "review-sidecars.py",
       "original_sha256": "22ffe83e8ffb842d0e37f230b28c88f322c4af2cc73febb1da1eb56009ff0afe",
-      "published_sha256": "22ffe83e8ffb842d0e37f230b28c88f322c4af2cc73febb1da1eb56009ff0afe",
-      "bytes": 1864,
-      "transformed": false
+      "published_sha256": "28d2ed15aec65a72fd86dcb92eab590c197d0544aa980fd2f9ed2068379d882f",
+      "bytes": 3201,
+      "transformed": true
     }
   ],
-  "notice": "Finalized fresh integration/publication observations, shared OpenAI lineage. Frozen76member ZIP unchanged. Actual final-head CI/Self/eligibility and canonical/postmerge/closing remote gates remain separate. No release approval, provider-independent certification, authority or historical failure erasure."
+  "notice": "Finalized fresh integration/publication observations, shared OpenAI lineage. Frozen76member ZIP unchanged. Actual final-head CI/Self/eligibility and canonical/postmerge/closing remote gates remain separate. No release approval, provider-independent certification, authority or historical failure erasure. Post-audit security fix (SEC001): removed dynamic AST exec/compile loading and non-optimized assert checks from review-sidecars script(s); frozen ZIP and review JSON payloads remain unchanged."
 }

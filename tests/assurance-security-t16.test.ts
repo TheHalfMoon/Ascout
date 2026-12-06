@@ -121,7 +121,7 @@ describe("UA-P06-T16 P6 qualification: section 11 hard-zero invariants", () => {
       "  ascout release [--require <domain>]... [--record] [--format json|terminal]",
       "  ascout serve [--host 127.0.0.1] [--port <port>] [--allow-exec]",
       "  ascout benchmark [--out <path>] [--record] [--format terminal|json|markdown]",
-      "  ascout evidence <list|show|verify|diff|export|prune|record> [options]",
+      "  ascout evidence <list|show|verify|diff|export|import|prune|recover|record> [options]",
       "  ascout report [--id <id>] [--format terminal|json|markdown] [--out <path>]",
       "  ascout mcp",
       "  ascout --help | --version",

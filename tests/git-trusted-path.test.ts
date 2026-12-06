@@ -18,6 +18,7 @@ import {
   GitIdentityError,
   readGitHeadState,
   readTreeDigestV1,
+  trustedGitBinaryName,
   trustedGitExecutable,
 } from "../src/git.js";
 
@@ -142,6 +143,29 @@ describe("Git executable resolution", () => {
     const selected = trustedGitExecutable(repo);
     expect(selected).not.toBeNull();
     expect(selected).not.toBe(join(linked, GIT_NAME));
+  });
+
+  it("memoizes resolved Git outside the repository and invalidates when the cached executable disappears or PATH is empty", () => {
+    expect(trustedGitBinaryName("win32")).toBe("git.exe");
+    expect(trustedGitBinaryName("linux")).toBe("git");
+    expect(trustedGitExecutable(join(base, "does-not-exist"))).toBeNull();
+    const outside = join(base, "cache-outside-bin");
+    plantGit(outside);
+    process.env.PATH = [outside, ORIGINAL_PATH].join(delimiter);
+    const first = trustedGitExecutable(repo);
+    expect(first).toBe(join(outside, GIT_NAME));
+    // Repeat call hits memoized cache entry cleanly.
+    expect(trustedGitExecutable(repo)).toBe(first);
+    // Remove cached binary so fast-path validation fails closed and re-discovers real Git.
+    rmSync(outside, { recursive: true, force: true });
+    const fallback = trustedGitExecutable(repo);
+    expect(fallback).not.toBeNull();
+    expect(fallback).not.toBe(first);
+
+    delete process.env.PATH;
+    const withoutPath = trustedGitExecutable(repo);
+    if (process.platform === "win32") expect(withoutPath).toBeNull();
+    else expect(withoutPath).not.toBeNull();
   });
 
   it.skipIf(process.platform === "win32")("searches a default path when PATH is unset", () => {

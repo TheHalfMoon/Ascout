@@ -2,10 +2,12 @@ import { escapeTerminalText } from "../terminal-text.js";
 import {
   diffEvidenceV1,
   exportEvidenceBundleV1,
+  importEvidenceBundleV1,
   listEvidenceManifestsV1,
   lookupEvidenceManifestV1,
   pruneEvidenceV1,
   recordCheckRunAsEvidenceV1,
+  recoverEvidenceStoreV1,
   verifyEvidenceV1,
 } from "./manifest.js";
 import {
@@ -26,7 +28,9 @@ export type EvidenceSubcommandV1 =
     }
   | { readonly action: "diff"; readonly leftId: string; readonly rightId: string; readonly json: boolean }
   | { readonly action: "export"; readonly id: string; readonly outPath: string; readonly json: boolean }
+  | { readonly action: "import"; readonly bundlePath: string; readonly json: boolean }
   | { readonly action: "prune"; readonly keepLast: number; readonly dryRun: boolean; readonly json: boolean }
+  | { readonly action: "recover"; readonly dryRun: boolean; readonly json: boolean }
   | { readonly action: "record"; readonly fromRun: string; readonly json: boolean };
 
 export interface ReportCommandOptionsV1 {
@@ -50,7 +54,7 @@ function parseJsonFormatFlag(args: readonly string[], index: number): boolean {
 export function parseEvidenceSubcommandArgsV1(args: readonly string[]): EvidenceSubcommandV1 {
   const [sub, ...rest] = args;
   if (sub === undefined) {
-    throw new Error("ascout evidence requires a subcommand: list | show | verify | diff | export | prune | record.");
+    throw new Error("ascout evidence requires a subcommand: list | show | verify | diff | export | import | prune | recover | record.");
   }
 
   let json = false;
@@ -107,7 +111,9 @@ export function parseEvidenceSubcommandArgsV1(args: readonly string[]): Evidence
       continue;
     }
     if (token === "--dry-run") {
-      if (sub !== "prune") throw new Error("--dry-run is valid only with ascout evidence prune.");
+      if (sub !== "prune" && sub !== "recover") {
+        throw new Error("--dry-run is valid only with ascout evidence prune or recover.");
+      }
       dryRun = true;
       continue;
     }
@@ -161,9 +167,17 @@ export function parseEvidenceSubcommandArgsV1(args: readonly string[]): Evidence
     if (id.toLowerCase() === "all") throw new Error("ascout evidence export requires a single evidence id or 'latest'.");
     return { action: "export", id, outPath, json };
   }
+  if (sub === "import") {
+    if (positionals.length !== 1) throw new Error("ascout evidence import requires a bundle file path.");
+    return { action: "import", bundlePath: positionals[0]!, json };
+  }
   if (sub === "prune") {
     if (positionals.length > 0) throw new Error("ascout evidence prune takes no positional arguments.");
     return { action: "prune", keepLast: keepLast ?? 10, dryRun, json };
+  }
+  if (sub === "recover") {
+    if (positionals.length > 0) throw new Error("ascout evidence recover takes no positional arguments.");
+    return { action: "recover", dryRun, json };
   }
   if (sub === "record") {
     if (positionals.length > 0) throw new Error("ascout evidence record takes no positional arguments.");
@@ -322,6 +336,18 @@ export async function runEvidenceCommandV1(
     return 0;
   }
 
+  if (subcommand.action === "import") {
+    const imported = await importEvidenceBundleV1(repoRoot, subcommand.bundlePath);
+    if (subcommand.json) {
+      io.writeStdout(`${JSON.stringify(imported, null, 2)}\n`);
+    } else {
+      io.writeStderr(
+        `imported ${escapeTerminalText(imported.evidence_id)} (manifest_sha256=${imported.manifest_sha256}, imported_objects=${imported.imported_objects}, already_present=${imported.already_present})\n`,
+      );
+    }
+    return 0;
+  }
+
   if (subcommand.action === "prune") {
     const report = await pruneEvidenceV1(repoRoot, { keepLast: subcommand.keepLast, dryRun: subcommand.dryRun });
     if (subcommand.json) {
@@ -332,6 +358,18 @@ export async function runEvidenceCommandV1(
       );
     }
     return 0;
+  }
+
+  if (subcommand.action === "recover") {
+    const recovered = await recoverEvidenceStoreV1(repoRoot, { dryRun: subcommand.dryRun });
+    if (subcommand.json) {
+      io.writeStdout(`${JSON.stringify(recovered, null, 2)}\n`);
+    } else {
+      io.writeStderr(
+        `evidence recover (dry_run=${recovered.dry_run}): removed_temp_files=${recovered.removed_temp_files.length} unsafe_temp_entries=${recovered.unsafe_temp_entries.length} status=${recovered.verification_status} intact=${recovered.intact_manifests} corrupt=${recovered.corrupt_items.length}\n`,
+      );
+    }
+    return recovered.verification_status === "TAMPERED" || recovered.unsafe_temp_entries.length > 0 ? 1 : 0;
   }
 
   const recorded = await recordCheckRunAsEvidenceV1(repoRoot, subcommand.fromRun);
