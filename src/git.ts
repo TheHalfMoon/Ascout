@@ -212,18 +212,24 @@ function sha256Bytes(value: Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function readAllDescriptorBytes(descriptor: number, maxBytes?: number): Buffer | null {
+function readDescriptorBytesWithScratch(descriptor: number, scratch: Buffer, maxBytes?: number): Buffer | null {
   const chunks: Buffer[] = [];
-  const buffer = Buffer.allocUnsafe(FILE_HASH_BUFFER_BYTES);
   let totalBytes = 0;
   while (true) {
-    const bytesRead = readSync(descriptor, buffer, 0, buffer.length, null);
+    const bytesRead = readSync(descriptor, scratch, 0, scratch.length, null);
     if (bytesRead === 0) break;
     totalBytes += bytesRead;
     if (maxBytes !== undefined && totalBytes > maxBytes) return null;
-    chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+    if (totalBytes === bytesRead && bytesRead < scratch.length) {
+      return Buffer.from(scratch.subarray(0, bytesRead));
+    }
+    chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
   }
-  return Buffer.concat(chunks);
+  return chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks);
+}
+
+function readAllDescriptorBytes(descriptor: number, maxBytes?: number): Buffer | null {
+  return readDescriptorBytesWithScratch(descriptor, Buffer.allocUnsafe(FILE_HASH_BUFFER_BYTES), maxBytes);
 }
 
 function gitBlobOidForBytes(value: Buffer, expectedOid: string): string {
@@ -364,11 +370,40 @@ export function resolveRepositoryIdentity(repositoryRoot: string): RepositoryIde
     : repositoryIdentityFromRemote(rawRemote);
 }
 
+let cachedTrustedGit: { readonly key: string; readonly resolved: string } | null = null;
+
+export function trustedGitBinaryName(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "git.exe" : "git";
+}
+
 // A PATH entry may name a directory the repository controls, including ".", so Git
 // resolves here to an absolute file outside the repository. This is not proof of
 // which Git it is: a directory the user put on PATH stays the user's authority.
 export function trustedGitExecutable(repositoryRoot: string): string | null {
-  return trustedExecutableOnPath(repositoryRoot, [process.platform === "win32" ? "git.exe" : "git"]);
+  let root: string;
+  try {
+    root = realpathSync.native(repositoryRoot);
+  } catch {
+    return null;
+  }
+  const gitName = trustedGitBinaryName(process.platform);
+  const cacheKey = `${root}\0${process.env.PATH ?? ""}\0${gitName}`;
+  if (cachedTrustedGit !== null && cachedTrustedGit.key === cacheKey) {
+    try {
+      const resolved = realpathSync.native(cachedTrustedGit.resolved);
+      if (resolved === cachedTrustedGit.resolved && statSync(resolved).isFile()) {
+        accessSync(resolved, fsConstants.X_OK);
+        return resolved;
+      }
+    } catch {
+      cachedTrustedGit = null;
+    }
+  }
+  const resolved = trustedExecutableOnPath(repositoryRoot, [gitName]);
+  if (resolved !== null) {
+    cachedTrustedGit = { key: cacheKey, resolved };
+  }
+  return resolved;
 }
 
 /**
@@ -858,63 +893,103 @@ function repositoryPath(repositoryRoot: string, path: string): string {
   return resolve(realParent, basename(logicalPath));
 }
 
+interface WorktreeWalkPass {
+  readonly canonicalRoot: string;
+  readonly parentCache: Map<string, string | null>;
+  readonly scratch: Buffer;
+}
+
+function createWorktreeWalkPass(canonicalRoot: string): WorktreeWalkPass {
+  return {
+    canonicalRoot,
+    parentCache: new Map<string, string | null>([["", canonicalRoot]]),
+    scratch: Buffer.allocUnsafe(FILE_HASH_BUFFER_BYTES),
+  };
+}
+
+function resolveParentDirInPass(
+  pass: WorktreeWalkPass,
+  dirRel: string,
+  entryPath: string,
+): string | null {
+  if (pass.parentCache.has(dirRel)) {
+    return pass.parentCache.get(dirRel)!;
+  }
+  const slash = dirRel.lastIndexOf("/");
+  const parentRel = slash === -1 ? "" : dirRel.slice(0, slash);
+  const segment = slash === -1 ? dirRel : dirRel.slice(slash + 1);
+  const parentDir = resolveParentDirInPass(pass, parentRel, entryPath);
+  if (parentDir === null) {
+    pass.parentCache.set(dirRel, null);
+    return null;
+  }
+  const current = resolve(parentDir, segment);
+  const stat = lstatSync(current, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined) {
+    pass.parentCache.set(dirRel, null);
+    return null;
+  }
+  let targetPath = current;
+  let targetStat = stat;
+  if (stat.isSymbolicLink()) {
+    try {
+      targetPath = realpathSync.native(current);
+    } catch {
+      throw new GitIdentityError(
+        "git_metadata_error",
+        `unable to resolve tree-digest parent path inside repository: ${entryPath}`,
+      );
+    }
+    if (!isContainedPath(pass.canonicalRoot, targetPath)) {
+      throw new GitIdentityError(
+        "git_metadata_error",
+        `tree-digest intermediate path resolves outside repository root: ${entryPath}`,
+      );
+    }
+    targetStat = lstatSync(targetPath, { bigint: true });
+  }
+  const resolved = targetStat.isDirectory() ? targetPath : null;
+  pass.parentCache.set(dirRel, resolved);
+  return resolved;
+}
+
+function resolveCandidateInPass(pass: WorktreeWalkPass, path: string): string | null {
+  const canonicalPath = requireCanonicalRepositoryPath(path);
+  const slash = canonicalPath.lastIndexOf("/");
+  const dirRel = slash === -1 ? "" : canonicalPath.slice(0, slash);
+  const baseName = slash === -1 ? canonicalPath : canonicalPath.slice(slash + 1);
+  const parentDir = resolveParentDirInPass(pass, dirRel, canonicalPath);
+  return parentDir === null ? null : resolve(parentDir, baseName);
+}
+
 /**
  * Resolves a tracked path inside `repositoryRoot`, returning null when any ancestor directory is
  * missing or was replaced by a non-directory (e.g. `rm -rf dir` or `rm -rf dir && touch dir`),
  * while failing closed if any intermediate symlink resolves outside `repositoryRoot`.
  */
 export function resolveTrackedCandidatePath(repositoryRoot: string, path: string): string | null {
-  const canonicalPath = requireCanonicalRepositoryPath(path);
-  const root = canonicalTreeDigestRepositoryRoot(repositoryRoot);
-  const segments = canonicalPath.split("/");
-  let current = root;
-  for (let index = 0; index < segments.length - 1; index += 1) {
-    current = resolve(current, segments[index]!);
-    const stat = lstatSync(current, { bigint: true, throwIfNoEntry: false });
-    if (stat === undefined) return null;
-    if (stat.isSymbolicLink()) {
-      let realAncestor: string;
-      try {
-        realAncestor = realpathSync.native(current);
-      } catch {
-        throw new GitIdentityError(
-          "git_metadata_error",
-          `unable to resolve tree-digest parent path inside repository: ${path}`,
-        );
-      }
-      if (!isContainedPath(root, realAncestor)) {
-        throw new GitIdentityError(
-          "git_metadata_error",
-          `tree-digest intermediate path resolves outside repository root: ${path}`,
-        );
-      }
-      if (!lstatSync(realAncestor, { bigint: true }).isDirectory()) return null;
-      current = realAncestor;
-      continue;
-    }
-    if (!stat.isDirectory()) return null;
-  }
-  return resolve(current, segments[segments.length - 1]!);
+  return resolveCandidateInPass(
+    createWorktreeWalkPass(canonicalTreeDigestRepositoryRoot(repositoryRoot)),
+    path,
+  );
 }
 
-export function openContainedRegularFile(
-  repositoryRoot: string,
+function openCandidateRegularFile(
+  candidate: string,
+  before: { readonly dev: bigint; readonly ino: bigint },
+  inspectAfterOpen: () => {
+    readonly contained: boolean;
+    readonly after: { readonly dev: bigint; readonly ino: bigint };
+  },
+  checkConsistent: typeof isConsistentOpenedWorktreeFile,
   path: string,
-  checkConsistent: typeof isConsistentOpenedWorktreeFile = isConsistentOpenedWorktreeFile,
 ): { readonly fd: number; readonly mode: bigint } {
-  const candidate = repositoryPath(repositoryRoot, path);
-  const before = lstatSync(candidate, { bigint: true, throwIfNoEntry: false });
-  if (before === undefined || !before.isFile()) {
-    throw new GitIdentityError("git_metadata_error", `tree-digest expected a regular file at ${path}`);
-  }
   const fd = openSync(candidate, OPEN_CONTAINED_REGULAR_FLAGS);
   try {
+    const { contained, after } = inspectAfterOpen();
     const opened = fstatSync(fd, { bigint: true });
-    const root = canonicalTreeDigestRepositoryRoot(repositoryRoot);
-    const realFile = realpathSync.native(candidate);
-    const after = lstatSync(realFile, { bigint: true });
     if (!checkConsistent({
-      contained: isContainedPath(root, realFile),
+      contained,
       beforeDev: before.dev,
       beforeIno: before.ino,
       openedIsFile: opened.isFile(),
@@ -932,14 +1007,59 @@ export function openContainedRegularFile(
   }
 }
 
-function streamHashContainedRegularFile(
+function openRegularInPass(
+  candidate: string,
+  before: { readonly dev: bigint; readonly ino: bigint },
+  path: string,
+): { readonly fd: number; readonly mode: bigint } {
+  return openCandidateRegularFile(
+    candidate,
+    before,
+    () => {
+      const after = lstatSync(candidate, { bigint: true });
+      return { contained: after.isFile(), after };
+    },
+    isConsistentOpenedWorktreeFile,
+    path,
+  );
+}
+
+export function openContainedRegularFile(
   repositoryRoot: string,
   path: string,
+  checkConsistent: typeof isConsistentOpenedWorktreeFile = isConsistentOpenedWorktreeFile,
+): { readonly fd: number; readonly mode: bigint } {
+  const candidate = repositoryPath(repositoryRoot, path);
+  const before = lstatSync(candidate, { bigint: true, throwIfNoEntry: false });
+  if (before === undefined || !before.isFile()) {
+    throw new GitIdentityError("git_metadata_error", `tree-digest expected a regular file at ${path}`);
+  }
+  return openCandidateRegularFile(
+    candidate,
+    before,
+    () => {
+      const realRoot = canonicalTreeDigestRepositoryRoot(repositoryRoot);
+      const realFile = realpathSync.native(candidate);
+      return {
+        contained: isContainedPath(realRoot, realFile),
+        after: lstatSync(realFile, { bigint: true }),
+      };
+    },
+    checkConsistent,
+    path,
+  );
+}
+
+function streamHashRegularInPass(
+  pass: WorktreeWalkPass,
+  candidate: string,
+  before: { readonly dev: bigint; readonly ino: bigint },
+  path: string,
 ): { readonly digest: string; readonly mode: bigint } {
-  const { fd, mode } = openContainedRegularFile(repositoryRoot, path);
+  const { fd, mode } = openRegularInPass(candidate, before, path);
   try {
     const hash = createHash("sha256");
-    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const chunk = pass.scratch;
     for (;;) {
       const bytesRead = readSync(fd, chunk, 0, chunk.length, null);
       if (bytesRead === 0) break;
@@ -951,13 +1071,15 @@ function streamHashContainedRegularFile(
   }
 }
 
-function readContainedRegularFile(
-  repositoryRoot: string,
+function readRegularInPass(
+  pass: WorktreeWalkPass,
+  candidate: string,
+  before: { readonly dev: bigint; readonly ino: bigint },
   path: string,
 ): { readonly bytes: Buffer; readonly mode: bigint } {
-  const { fd, mode } = openContainedRegularFile(repositoryRoot, path);
+  const { fd, mode } = openRegularInPass(candidate, before, path);
   try {
-    return { bytes: readAllDescriptorBytes(fd)!, mode };
+    return { bytes: readDescriptorBytesWithScratch(fd, pass.scratch)!, mode };
   } finally {
     closeSync(fd);
   }
@@ -985,16 +1107,10 @@ export function readContainedWorktreeText(
   }
 }
 
-function readSymlinkTarget(repositoryRoot: string, path: string): Buffer {
-  const absolutePath = repositoryPath(repositoryRoot, path);
+function readSymlinkTargetAt(candidate: string, path: string): Buffer {
   try {
-    const stat = lstatSync(absolutePath);
-    if (!stat.isSymbolicLink()) {
-      throw new GitIdentityError("git_metadata_error", `tree-digest expected a symlink at ${path}`);
-    }
-    return readlinkSync(absolutePath, { encoding: "buffer" });
-  } catch (error) {
-    if (error instanceof GitIdentityError) throw error;
+    return readlinkSync(candidate, { encoding: "buffer" });
+  } catch {
     throw new GitIdentityError("git_metadata_error", `unable to read symlink target for tree digest: ${path}`);
   }
 }
@@ -1032,14 +1148,14 @@ type WorktreeObservation =
   | { readonly present: false };
 
 function observeWorktreeTrackedEntry(
-  repositoryRoot: string,
+  pass: WorktreeWalkPass,
   path: string,
   referenceMode: string,
   expectedOid: string,
   attributes: ReadonlyMap<string, GitPathEolAttributes>,
   coreConfig: GitCoreWorktreeConfig,
 ): WorktreeObservation {
-  const candidate = resolveTrackedCandidatePath(repositoryRoot, path);
+  const candidate = resolveCandidateInPass(pass, path);
   if (candidate === null) {
     return { present: false };
   }
@@ -1049,7 +1165,7 @@ function observeWorktreeTrackedEntry(
   }
 
   if (stat.isSymbolicLink()) {
-    const rawBytes = readSymlinkTarget(repositoryRoot, path);
+    const rawBytes = readSymlinkTargetAt(candidate, path);
     return {
       present: true,
       type: "symlink",
@@ -1063,7 +1179,7 @@ function observeWorktreeTrackedEntry(
     throw new GitIdentityError("git_metadata_error", `unsupported worktree entry type at ${path}`);
   }
 
-  const { bytes: rawBytes, mode: modeBits } = readContainedRegularFile(repositoryRoot, path);
+  const { bytes: rawBytes, mode: modeBits } = readRegularInPass(pass, candidate, stat, path);
   // Under core.symlinks=false (e.g. Windows without symlink privilege), Git materializes 120000
   // entries as regular files holding the symlink target text.
   if (referenceMode === "120000" && !coreConfig.symlinks) {
@@ -1102,7 +1218,7 @@ function observeWorktreeTrackedEntry(
 }
 
 function collectUnstagedEntries(
-  repositoryRoot: string,
+  pass: WorktreeWalkPass,
   index: readonly TreeDigestIndexEntry[],
   attributes: ReadonlyMap<string, GitPathEolAttributes>,
   coreConfig: GitCoreWorktreeConfig,
@@ -1117,7 +1233,7 @@ function collectUnstagedEntries(
     }
     const indexType = worktreeTypeFromMode(entry.mode, entry.path);
     const observed = observeWorktreeTrackedEntry(
-      repositoryRoot,
+      pass,
       entry.path,
       entry.mode,
       entry.oid,
@@ -1151,21 +1267,22 @@ function collectUnstagedEntries(
   return entries;
 }
 
-function untrackedWorktreeEntry(repositoryRoot: string, path: string): TreeDigestUntrackedEntry {
-  const absolutePath = repositoryPath(repositoryRoot, path);
+function untrackedWorktreeEntry(pass: WorktreeWalkPass, path: string): TreeDigestUntrackedEntry {
+  const candidate = resolveCandidateInPass(pass, path);
   try {
-    const stat = lstatSync(absolutePath, { bigint: true });
+    if (candidate === null) throw new Error("missing parent");
+    const stat = lstatSync(candidate, { bigint: true });
     if (stat.isSymbolicLink()) {
       return {
         path,
         type: "symlink",
         mode: "120000",
-        digest: sha256Bytes(readSymlinkTarget(repositoryRoot, path)),
+        digest: sha256Bytes(readSymlinkTargetAt(candidate, path)),
         ignored: false,
       };
     }
     if (stat.isFile()) {
-      const { digest, mode } = streamHashContainedRegularFile(repositoryRoot, path);
+      const { digest, mode } = streamHashRegularInPass(pass, candidate, stat, path);
       return {
         path,
         type: "file",
@@ -1184,13 +1301,13 @@ function untrackedWorktreeEntry(repositoryRoot: string, path: string): TreeDiges
   }
 }
 
-function parseUntrackedEntries(repositoryRoot: string, buffer: Buffer): TreeDigestUntrackedEntry[] {
+function parseUntrackedEntries(pass: WorktreeWalkPass, buffer: Buffer): TreeDigestUntrackedEntry[] {
   const records = splitNullTerminated(buffer, "git ls-files --others output");
   const entries: TreeDigestUntrackedEntry[] = [];
   for (const record of records) {
     const path = requireCanonicalRepositoryPath(decodeUtf8(record, "git untracked path"));
     if (isAscoutRuntimePath(path)) continue;
-    entries.push(untrackedWorktreeEntry(repositoryRoot, path));
+    entries.push(untrackedWorktreeEntry(pass, path));
   }
   return entries;
 }
@@ -1274,10 +1391,11 @@ function collectTreeDigestV1(repositoryRoot: string): TreeDigestV1 {
   const index = readIndexEntries(repositoryRoot);
   const untrackedOutput = readUntrackedOutput(repositoryRoot);
   const attributes = inspectGitAttributesAndRefuseFilters(repositoryRoot, index, untrackedOutput);
+  const pass = createWorktreeWalkPass(repositoryRoot);
   const unstaged = index.length === 0
     ? []
-    : collectUnstagedEntries(repositoryRoot, index, attributes, readGitCoreWorktreeConfig(repositoryRoot));
-  const untracked = parseUntrackedEntries(repositoryRoot, untrackedOutput);
+    : collectUnstagedEntries(pass, index, attributes, readGitCoreWorktreeConfig(repositoryRoot));
+  const untracked = parseUntrackedEntries(pass, untrackedOutput);
 
   return treeDigestV1FromState({ head, index, unstaged, untracked });
 }
@@ -1385,13 +1503,15 @@ function readOdbBlobsBatch(
   return parsed.blobs;
 }
 
-function streamAnalyzeUntrackedRegularFile(
-  repositoryRoot: string,
+function streamAnalyzeUntrackedRegularInPass(
+  pass: WorktreeWalkPass,
+  candidate: string,
+  before: { readonly dev: bigint; readonly ino: bigint },
   path: string,
 ): { readonly binary: boolean; readonly lineCount: number } {
-  const { fd } = openContainedRegularFile(repositoryRoot, path);
+  const { fd } = openRegularInPass(candidate, before, path);
   try {
-    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const chunk = pass.scratch;
     let inspectedForBinary = 0;
     let totalBytes = 0;
     let newlines = 0;
@@ -1419,11 +1539,12 @@ function streamAnalyzeUntrackedRegularFile(
   }
 }
 
-function untrackedPathToChangedFile(repositoryRoot: string, path: string): GitChangedFile {
-  const absolutePath = repositoryPath(repositoryRoot, path);
+function untrackedPathToChangedFile(pass: WorktreeWalkPass, path: string): GitChangedFile {
+  const candidate = resolveCandidateInPass(pass, path);
   let stat;
   try {
-    stat = lstatSync(absolutePath, { bigint: true });
+    if (candidate === null) throw new Error("missing parent");
+    stat = lstatSync(candidate, { bigint: true });
   } catch {
     throw new GitIdentityError("git_metadata_error", `unable to inspect untracked diff entry: ${path}`);
   }
@@ -1437,7 +1558,7 @@ function untrackedPathToChangedFile(repositoryRoot: string, path: string): GitCh
     };
   }
 
-  const analysis = streamAnalyzeUntrackedRegularFile(repositoryRoot, path);
+  const analysis = streamAnalyzeUntrackedRegularInPass(pass, candidate, stat, path);
   if (analysis.binary) {
     return {
       path,
@@ -1510,6 +1631,7 @@ export function readWorkingTreeComparison(
     [...headEntries.keys()],
   );
   const coreConfig = readGitCoreWorktreeConfig(canonicalRoot);
+  const pass = createWorktreeWalkPass(canonicalRoot);
 
   const indexMap = new Map<string, TreeDigestIndexEntry>();
   for (const entry of index) {
@@ -1531,7 +1653,7 @@ export function readWorkingTreeComparison(
       continue;
     }
     const observed = observeWorktreeTrackedEntry(
-      canonicalRoot,
+      pass,
       path,
       indexEntry.mode,
       head.oid,
@@ -1560,7 +1682,7 @@ export function readWorkingTreeComparison(
   for (const [path, entry] of indexMap) {
     if (headEntries.has(path)) continue;
     const observed = observeWorktreeTrackedEntry(
-      canonicalRoot,
+      pass,
       path,
       entry.mode,
       entry.oid,
@@ -1709,7 +1831,7 @@ export function readWorkingTreeComparison(
   }
 
   const untracked = parseNonignoredUntrackedPaths(untrackedOutput)
-    .map((path) => untrackedPathToChangedFile(canonicalRoot, path));
+    .map((path) => untrackedPathToChangedFile(pass, path));
 
   return {
     kind: "working_tree_vs_head",
@@ -1840,11 +1962,12 @@ export function worktreeMatchesCommitV1(repositoryRoot: string, sha: string): bo
   if (index.some((entry) => entry.stage !== 0)) return false;
   if (index.length !== commitEntries.size) return false;
   const coreConfig = readGitCoreWorktreeConfig(canonicalRoot);
+  const pass = createWorktreeWalkPass(canonicalRoot);
   for (const entry of index) {
     const expected = commitEntries.get(entry.path);
     if (expected === undefined) return false;
     const observed = observeWorktreeTrackedEntry(
-      canonicalRoot,
+      pass,
       entry.path,
       entry.mode,
       expected.oid,

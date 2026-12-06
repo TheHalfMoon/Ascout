@@ -7,7 +7,7 @@ import {
   canonicalAssuranceSha256V1,
 } from "../assurance/contracts/canonical-serialization.js";
 import { readGitHeadState, readTreeDigestV1 } from "../git.js";
-import { acquireRunLock } from "../lock.js";
+import { acquireRunLock, RunLockError } from "../lock.js";
 import { ASCOUT_PACKAGE_VERSION } from "../mcp/server.js";
 import { validateReceiptForAcceptance } from "../receipt/json.js";
 import type { ReceiptV1 } from "../receipt/model.js";
@@ -114,6 +114,7 @@ export interface EvidenceVerifyItemV1 {
   readonly expected_digest_matched: boolean | null;
   readonly chain_status: "genesis" | "linked" | "parent_pruned" | "chain_tampered";
   readonly checked_objects: number;
+  readonly duplicate_payload_evidence_ids: readonly string[];
   readonly issues: readonly string[];
 }
 
@@ -165,9 +166,28 @@ export interface EvidencePruneReportV1 {
   readonly removed_object_digests: readonly string[];
 }
 
+export interface EvidenceRecoverReportV1 {
+  readonly dry_run: boolean;
+  readonly removed_temp_files: readonly string[];
+  readonly unsafe_temp_entries: readonly string[];
+  readonly verification_status: EvidenceVerifyReportV1["status"];
+  readonly intact_manifests: number;
+  readonly corrupt_items: readonly string[];
+}
+
+export interface EvidenceImportReportV1 {
+  readonly evidence_id: string;
+  readonly manifest_sha256: string;
+  readonly imported_objects: number;
+  readonly already_present: boolean;
+}
+
 const MANIFEST_MAX_BYTES = 2 * 1024 * 1024;
+const BUNDLE_MAX_BYTES = 32 * 1024 * 1024;
 const RECEIPT_MAX_BYTES = 8 * 1024 * 1024;
 const RUN_MANIFEST_MAX_BYTES = 64 * 1024;
+
+const HEX_SHARD = /^[0-9a-f]{2}$/u;
 
 const EVIDENCE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,79}$/u;
 const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
@@ -191,6 +211,16 @@ const MANIFEST_KEYS = [
 ].join(",");
 const SOURCE_KEYS = ["detached", "dirty", "head_sha", "worktree_tree_digest"].join(",");
 const ARTIFACT_KEYS = ["byte_length", "media_type", "redacted", "role", "sha256"].join(",");
+const BUNDLE_KEYS = [
+  "bundle_format",
+  "bundle_sha256",
+  "disclosure",
+  "exported_at",
+  "integrity_scope",
+  "manifest",
+  "objects",
+].join(",");
+const BUNDLE_OBJECT_KEYS = ["data", "encoding", "sha256"].join(",");
 
 export const LOCAL_INTEGRITY_DISCLOSURE =
   "Local SHA-256 content integrity only; verifies stored bytes have not changed since capture, and does not prove external authorship or non-repudiation unless anchored with --expected-digest.";
@@ -419,6 +449,26 @@ function defaultSecretValues(): readonly string[] {
   });
 }
 
+export async function releaseRunLockSafelyV1(
+  lock: { release(): Promise<void> },
+  options: { readonly maxAttempts?: number; readonly retryDelayMs?: number } = {},
+): Promise<void> {
+  const maxAttempts = options.maxAttempts ?? 8;
+  const retryDelayMs = options.retryDelayMs ?? 15;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await lock.release();
+      return;
+    } catch (error) {
+      const isBusy = error instanceof RunLockError && error.code === "run_lock_recovery_busy";
+      if (!isBusy || attempt >= maxAttempts) {
+        throw error;
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, retryDelayMs));
+    }
+  }
+}
+
 async function withOptionalRunLock<T>(
   repoRoot: string,
   skipLock: boolean,
@@ -429,7 +479,7 @@ async function withOptionalRunLock<T>(
   try {
     return action();
   } finally {
-    await lock.release();
+    await releaseRunLockSafelyV1(lock);
   }
 }
 
@@ -533,10 +583,20 @@ interface VerifiedManifestWithObjectsV1 {
   readonly objects: ReadonlyMap<string, Buffer>;
 }
 
+function findDuplicatePayloadIds(
+  manifest: EvidenceManifestV1,
+  manifests: readonly EvidenceManifestV1[],
+): readonly string[] {
+  return manifests
+    .filter((other) => other.evidence_id !== manifest.evidence_id && other.payload_sha256 === manifest.payload_sha256)
+    .map((other) => other.evidence_id);
+}
+
 function verifySingleManifest(
   repoRoot: string,
   manifest: EvidenceManifestV1,
   allBySha: ReadonlyMap<string, EvidenceManifestV1>,
+  duplicatePayloadIds: readonly string[],
   collectObjects: boolean,
   expectedDigest?: string,
 ): VerifiedManifestWithObjectsV1 {
@@ -604,6 +664,7 @@ function verifySingleManifest(
       expected_digest_matched: expectedMatched,
       chain_status: chainStatus,
       checked_objects: checkedObjects,
+      duplicate_payload_evidence_ids: duplicatePayloadIds,
       issues,
     },
     objects,
@@ -627,7 +688,13 @@ export function verifyEvidenceV1(
 
   if (target === "all") {
     const items: EvidenceVerifyItemV1[] = listed.manifests.map((manifest) =>
-      verifySingleManifest(root, manifest, bySha, false).item,
+      verifySingleManifest(
+        root,
+        manifest,
+        bySha,
+        findDuplicatePayloadIds(manifest, listed.manifests),
+        false,
+      ).item,
     );
     for (const file of listed.corrupt_files) {
       items.push({
@@ -637,6 +704,7 @@ export function verifyEvidenceV1(
         expected_digest_matched: null,
         chain_status: "genesis",
         checked_objects: 0,
+        duplicate_payload_evidence_ids: [],
         issues: [`manifest file ${file} is corrupt or non-conforming`],
       });
     }
@@ -671,6 +739,7 @@ export function verifyEvidenceV1(
           expected_digest_matched: options.expectedDigest === undefined ? null : false,
           chain_status: "genesis",
           checked_objects: 0,
+          duplicate_payload_evidence_ids: [],
           issues: [`evidence manifest ${JSON.stringify(target)} was not found`],
         },
       ],
@@ -689,13 +758,21 @@ export function verifyEvidenceV1(
           expected_digest_matched: options.expectedDigest === undefined ? null : false,
           chain_status: "genesis",
           checked_objects: 0,
+          duplicate_payload_evidence_ids: [],
           issues: [lookup.reason],
         },
       ],
     };
   }
 
-  const verified = verifySingleManifest(root, lookup.manifest, bySha, false, options.expectedDigest);
+  const verified = verifySingleManifest(
+    root,
+    lookup.manifest,
+    bySha,
+    findDuplicatePayloadIds(lookup.manifest, listed.manifests),
+    false,
+    options.expectedDigest,
+  );
   return {
     status: verified.item.status,
     integrity_scope: "local_content_hash_only",
@@ -780,7 +857,13 @@ export function exportEvidenceBundleV1(
   }
   const listed = listEvidenceManifestsV1(root);
   const bySha = new Map(listed.manifests.map((m) => [m.manifest_sha256, m]));
-  const verified = verifySingleManifest(root, lookup.manifest, bySha, true);
+  const verified = verifySingleManifest(
+    root,
+    lookup.manifest,
+    bySha,
+    findDuplicatePayloadIds(lookup.manifest, listed.manifests),
+    true,
+  );
   if (verified.item.status !== "CONTENT_INTEGRITY_VERIFIED") {
     throw new Error(`Refusing to export unverified evidence (${verified.item.status}): ${verified.item.issues.join("; ")}`);
   }
@@ -863,6 +946,203 @@ export async function pruneEvidenceV1(
       kept_evidence_ids: kept.map((m) => m.evidence_id),
       removed_evidence_ids: removedIds,
       removed_object_digests: removedDigests,
+    };
+  });
+}
+
+function scanTempEntriesInDir(
+  dir: string | null,
+  relPrefix: string,
+  dryRun: boolean,
+  removed: string[],
+  unsafe: string[],
+): void {
+  if (dir === null) return;
+  for (const name of readdirSync(dir).sort()) {
+    if (!name.startsWith(".tmp-")) continue;
+    const entryPath = join(dir, name);
+    const stat = lstatSync(entryPath, { bigint: true });
+    const rel = `${relPrefix}/${name}`;
+    if (stat.isFile() && stat.nlink === 1n) {
+      removed.push(rel);
+      if (!dryRun) unlinkSync(entryPath);
+    } else {
+      unsafe.push(rel);
+    }
+  }
+}
+
+export async function recoverEvidenceStoreV1(
+  repoRoot: string,
+  options: { readonly dryRun?: boolean; readonly skipLock?: boolean } = {},
+): Promise<EvidenceRecoverReportV1> {
+  const root = resolve(repoRoot);
+  const dryRun = options.dryRun === true;
+  return withOptionalRunLock(root, options.skipLock === true, () => {
+    const removedTempFiles: string[] = [];
+    const unsafeTempEntries: string[] = [];
+    const manifestsDir = ensureContainedPhysicalDirV1(
+      root,
+      [EVIDENCE_DIR_NAME, EVIDENCE_MANIFESTS_SUBDIR],
+      false,
+    );
+    scanTempEntriesInDir(manifestsDir, "evidence", dryRun, removedTempFiles, unsafeTempEntries);
+
+    const objectsRoot = ensureContainedPhysicalDirV1(
+      root,
+      [EVIDENCE_DIR_NAME, "objects", "sha256"],
+      false,
+    );
+    if (objectsRoot !== null) {
+      for (const shard of readdirSync(objectsRoot).sort()) {
+        if (!HEX_SHARD.test(shard)) continue;
+        const shardPath = join(objectsRoot, shard);
+        if (!lstatSync(shardPath, { bigint: true }).isDirectory()) continue;
+        scanTempEntriesInDir(shardPath, `objects/sha256/${shard}`, dryRun, removedTempFiles, unsafeTempEntries);
+      }
+    }
+
+    const verification = verifyEvidenceV1(root, "all");
+    return {
+      dry_run: dryRun,
+      removed_temp_files: removedTempFiles,
+      unsafe_temp_entries: unsafeTempEntries,
+      verification_status: verification.status,
+      intact_manifests: verification.items.filter((item) => item.status === "CONTENT_INTEGRITY_VERIFIED").length,
+      corrupt_items: verification.items
+        .filter((item) => item.status === "TAMPERED")
+        .map((item) => item.evidence_id),
+    };
+  });
+}
+
+function parseEvidenceBundleV1(rawText: string): {
+  readonly manifest: EvidenceManifestV1;
+  readonly objects: ReadonlyMap<string, Buffer>;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error("Evidence bundle is not valid JSON.");
+  }
+  if (!isObjectRecord(parsed) || !hasExactKeys(parsed, BUNDLE_KEYS)) {
+    throw new Error("Evidence bundle must be a conforming v1 bundle object.");
+  }
+  if (
+    parsed.bundle_format !== "ascout.evidence-bundle.v1" ||
+    typeof parsed.exported_at !== "string" ||
+    parsed.integrity_scope !== "local_content_hash_only" ||
+    typeof parsed.disclosure !== "string" ||
+    typeof parsed.bundle_sha256 !== "string" ||
+    !isValidSha256HexV1(parsed.bundle_sha256) ||
+    !isObjectRecord(parsed.objects)
+  ) {
+    throw new Error("Evidence bundle header fields are invalid.");
+  }
+  const manifest = parseEvidenceManifestV1(canonicalAssuranceJsonV1(parsed.manifest));
+  if (manifest === null) {
+    throw new Error("Evidence bundle manifest is missing or malformed.");
+  }
+  const expectedBundleSha = canonicalAssuranceSha256V1({
+    bundle_format: parsed.bundle_format,
+    exported_at: parsed.exported_at,
+    integrity_scope: parsed.integrity_scope,
+    disclosure: parsed.disclosure,
+    manifest,
+    objects: parsed.objects,
+  });
+  if (expectedBundleSha !== parsed.bundle_sha256) {
+    throw new Error("Evidence bundle failed bundle_sha256 integrity verification.");
+  }
+  const expectedManifestSha = safeManifestSha256(manifest);
+  if (expectedManifestSha !== manifest.manifest_sha256) {
+    throw new Error("Evidence bundle failed manifest_sha256 integrity verification.");
+  }
+
+  const decodedObjects = new Map<string, Buffer>();
+  for (const [digest, entry] of Object.entries(parsed.objects)) {
+    if (
+      !isValidSha256HexV1(digest) ||
+      !isObjectRecord(entry) ||
+      !hasExactKeys(entry, BUNDLE_OBJECT_KEYS) ||
+      entry.encoding !== "base64" ||
+      entry.sha256 !== digest ||
+      typeof entry.data !== "string"
+    ) {
+      throw new Error(`Evidence bundle contains an invalid object entry for ${JSON.stringify(digest)}.`);
+    }
+    const bytes = Buffer.from(entry.data, "base64");
+    if (sha256HexV1(bytes) !== digest) {
+      throw new Error(`Evidence bundle object ${digest} failed SHA-256 verification.`);
+    }
+    decodedObjects.set(digest, bytes);
+  }
+
+  if (!decodedObjects.has(manifest.payload_sha256)) {
+    throw new Error(`Evidence bundle is missing payload object ${manifest.payload_sha256}.`);
+  }
+  for (const artifact of manifest.artifacts) {
+    const obj = decodedObjects.get(artifact.sha256);
+    if (obj === undefined) {
+      throw new Error(`Evidence bundle is missing artifact ${artifact.role} (${artifact.sha256}).`);
+    }
+    if (obj.byteLength !== artifact.byte_length) {
+      throw new Error(`Evidence bundle artifact ${artifact.role} byte_length mismatch.`);
+    }
+  }
+  return { manifest, objects: decodedObjects };
+}
+
+export async function importEvidenceBundleV1(
+  repoRoot: string,
+  bundlePath: string,
+  options: { readonly skipLock?: boolean } = {},
+): Promise<EvidenceImportReportV1> {
+  const resolvedBundlePath = resolve(bundlePath);
+  const read = readBoundedRegularFileV1(resolvedBundlePath, BUNDLE_MAX_BYTES);
+  if (read.kind !== "ok") {
+    throw new Error(`Unable to read evidence bundle (${read.kind}): ${resolvedBundlePath}`);
+  }
+  const { manifest, objects } = parseEvidenceBundleV1(read.bytes.toString("utf8"));
+  const root = resolve(repoRoot);
+  return withOptionalRunLock(root, options.skipLock === true, () => {
+    const lookup = lookupEvidenceManifestV1(root, manifest.evidence_id);
+    if (lookup.state === "corrupt") {
+      throw new Error(`Refusing to import over corrupt manifest ${manifest.evidence_id}: ${lookup.reason}`);
+    }
+    if (lookup.state === "ok" && lookup.manifest.manifest_sha256 !== manifest.manifest_sha256) {
+      throw new Error(
+        `Evidence manifest ${manifest.evidence_id} already exists with a different manifest_sha256.`,
+      );
+    }
+    let importedObjects = 0;
+    for (const bytes of objects.values()) {
+      const stored = putCasObjectV1(root, bytes);
+      if (!stored.already_present) importedObjects += 1;
+    }
+    if (lookup.state === "ok") {
+      return {
+        evidence_id: manifest.evidence_id,
+        manifest_sha256: manifest.manifest_sha256,
+        imported_objects: importedObjects,
+        already_present: true,
+      };
+    }
+    const manifestsDir = ensureContainedPhysicalDirV1(
+      root,
+      [EVIDENCE_DIR_NAME, EVIDENCE_MANIFESTS_SUBDIR],
+      true,
+    )!;
+    writeAtomicSafeRegularFileV1(
+      join(manifestsDir, `${manifest.evidence_id}.json`),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+    );
+    return {
+      evidence_id: manifest.evidence_id,
+      manifest_sha256: manifest.manifest_sha256,
+      imported_objects: importedObjects,
+      already_present: false,
     };
   });
 }

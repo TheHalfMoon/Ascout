@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { runCheck } from "../src/check.js";
 import { runCli } from "../src/cli.js";
+import { RunLockError } from "../src/lock.js";
 import { writePackageNodeCommandShim } from "./helpers/native-command-shim.js";
 import {
   CAS_MAX_OBJECT_BYTES,
@@ -33,12 +34,16 @@ import {
   runReportCommandV1,
 } from "../src/evidence/cli-command.js";
 import {
+  canonicalAssuranceSha256V1,
+} from "../src/assurance/contracts/canonical-serialization.js";
+import {
   captureEvidenceSourceIdentityV1,
   diffEvidenceV1,
   evidenceManifestPathV1,
   evidenceManifestsRootV1,
   exportEvidenceBundleV1,
   findLatestCheckRunReceiptV1,
+  importEvidenceBundleV1,
   isValidEvidenceIdV1,
   listEvidenceManifestsV1,
   lookupEvidenceManifestV1,
@@ -47,6 +52,8 @@ import {
   readEvidenceManifestV1,
   recordCheckRunAsEvidenceV1,
   recordEvidenceV1,
+  recoverEvidenceStoreV1,
+  releaseRunLockSafelyV1,
   verifyEvidenceV1,
 } from "../src/evidence/manifest.js";
 import { buildVerificationReportV1, writeReportToFileV1 } from "../src/evidence/report.js";
@@ -816,6 +823,9 @@ describe("Ascout Evidence manifests, integrity verification, diff, export, prune
       ["record", "--from-run", ""],
       ["record", "extra"],
       ["list", "--unknown-flag"],
+      ["import"],
+      ["import", "a", "b"],
+      ["recover", "extra"],
     ]) {
       expect(() => parseEvidenceSubcommandArgsV1(bad), bad.join(" ")).toThrow();
     }
@@ -829,5 +839,317 @@ describe("Ascout Evidence manifests, integrity verification, diff, export, prune
     ]) {
       expect(() => parseReportArgsV1(badReport), badReport.join(" ")).toThrow();
     }
+  }, 240_000);
+
+  it("detects duplicate payloads, recovers interrupted .tmp-* writes safely, imports verified bundles, and serializes concurrent writers", async () => {
+    const srcRepo = makeGitRepo();
+    const dstRepo = makeGitRepo();
+    const emptyRepo = makeDir("ascout-empty-recover-");
+
+    // Empty store recover with default options.
+    const emptyRecover = await recoverEvidenceStoreV1(emptyRepo);
+    expect(emptyRecover).toEqual({
+      dry_run: false,
+      removed_temp_files: [],
+      unsafe_temp_entries: [],
+      verification_status: "INCOMPLETE",
+      intact_manifests: 0,
+      corrupt_items: [],
+    });
+
+    const dupA = await recordEvidenceV1(srcRepo, {
+      kind: "check",
+      verdict: "PASS",
+      exit_code: 0,
+      summary: "dup A",
+      payload: { shared: true },
+      artifacts: [{ role: "log", media_type: "text/plain", content: "log-a" }],
+      created_at: "2026-11-28T01:00:00.000Z",
+      evidence_id: "ev_dup_a",
+      skipLock: true,
+    });
+    const dupB = await recordEvidenceV1(srcRepo, {
+      kind: "check",
+      verdict: "PASS",
+      exit_code: 0,
+      summary: "dup B",
+      payload: { shared: true },
+      created_at: "2026-11-28T02:00:00.000Z",
+      evidence_id: "ev_dup_b",
+      skipLock: true,
+    });
+    await recordEvidenceV1(srcRepo, {
+      kind: "review",
+      verdict: "PASS",
+      exit_code: 0,
+      summary: "distinct",
+      payload: { shared: false },
+      created_at: "2026-11-28T03:00:00.000Z",
+      evidence_id: "ev_distinct_c",
+      skipLock: true,
+    });
+
+    const allVerified = verifyEvidenceV1(srcRepo, "all");
+    expect(allVerified.status).toBe("CONTENT_INTEGRITY_VERIFIED");
+    const byId = new Map(allVerified.items.map((item) => [item.evidence_id, item]));
+    expect(byId.get("ev_dup_a")?.duplicate_payload_evidence_ids).toEqual(["ev_dup_b"]);
+    expect(byId.get("ev_dup_b")?.duplicate_payload_evidence_ids).toEqual(["ev_dup_a"]);
+    expect(byId.get("ev_distinct_c")?.duplicate_payload_evidence_ids).toEqual([]);
+    expect(verifyEvidenceV1(srcRepo, dupA.evidence_id).items[0]?.duplicate_payload_evidence_ids).toEqual([
+      dupB.evidence_id,
+    ]);
+
+    // Seed interrupted temp files, unsafe temp dir, hard-linked temp file, and non-shard entries for recover.
+    const shard = dupA.payload_sha256.slice(0, 2);
+    const evTemp = join(evidenceManifestsRootV1(srcRepo), ".tmp-interrupted.json");
+    const objTemp = join(casObjectsRootV1(srcRepo), shard, ".tmp-interrupted-obj");
+    const unsafeDir = join(evidenceManifestsRootV1(srcRepo), ".tmp-unsafe-dir");
+    const anchorFile = join(evidenceManifestsRootV1(srcRepo), "keep.note");
+    const unsafeHardlink = join(evidenceManifestsRootV1(srcRepo), ".tmp-hardlink");
+    writeFileSync(evTemp, "partial");
+    writeFileSync(objTemp, "partial-obj");
+    mkdirSync(unsafeDir);
+    writeFileSync(anchorFile, "anchor");
+    linkSync(anchorFile, unsafeHardlink);
+    writeFileSync(join(casObjectsRootV1(srcRepo), "README.txt"), "ignore");
+    writeFileSync(join(casObjectsRootV1(srcRepo), "ff"), "non-dir-shard");
+
+    const ioOut: string[] = [];
+    const ioErr: string[] = [];
+    const io = {
+      writeStdout: (s: string) => { ioOut.push(s); },
+      writeStderr: (s: string) => { ioErr.push(s); },
+    };
+
+    const dryRecover = await recoverEvidenceStoreV1(srcRepo, { dryRun: true, skipLock: true });
+    expect(dryRecover.dry_run).toBe(true);
+    expect(dryRecover.removed_temp_files).toEqual([
+      "evidence/.tmp-interrupted.json",
+      `objects/sha256/${shard}/.tmp-interrupted-obj`,
+    ]);
+    expect(dryRecover.unsafe_temp_entries).toEqual(["evidence/.tmp-hardlink", "evidence/.tmp-unsafe-dir"]);
+
+    // CLI recover fails closed (exit 1) while unsafe temp entries remain.
+    expect(await runEvidenceCommandV1(srcRepo, parseEvidenceSubcommandArgsV1(["recover", "--dry-run", "--format", "json"]), io)).toBe(1);
+    expect(JSON.parse(ioOut.join("")).unsafe_temp_entries).toHaveLength(2);
+
+    // Also exit 1 when corrupt manifest exists.
+    rmSync(unsafeDir, { recursive: true, force: true });
+    rmSync(unsafeHardlink);
+    rmSync(anchorFile);
+    const corruptPath = join(evidenceManifestsRootV1(srcRepo), "corrupt.json");
+    writeFileSync(corruptPath, "{broken");
+    ioErr.length = 0;
+    expect(await runEvidenceCommandV1(srcRepo, parseEvidenceSubcommandArgsV1(["recover"]), io)).toBe(1);
+    expect(ioErr.join("")).toContain("status=TAMPERED intact=3 corrupt=1");
+    rmSync(corruptPath);
+
+    writeFileSync(join(evidenceManifestsRootV1(srcRepo), ".tmp-cli-clean.json"), "partial");
+    expect(await runEvidenceCommandV1(srcRepo, parseEvidenceSubcommandArgsV1(["recover"]), io)).toBe(0);
+
+    const cleanRecover = await recoverEvidenceStoreV1(srcRepo);
+    expect(cleanRecover.verification_status).toBe("CONTENT_INTEGRITY_VERIFIED");
+    expect(cleanRecover.intact_manifests).toBe(3);
+
+    // Export portable bundle and import into clean dstRepo.
+    const bundlePath = join(srcRepo, ".ascout", "portable-dup-a.json");
+    const exported = exportEvidenceBundleV1(srcRepo, dupA.evidence_id, bundlePath, {
+      exportedAt: "2026-11-28T04:00:00.000Z",
+    });
+
+    await expect(importEvidenceBundleV1(dstRepo, join(srcRepo, ".ascout", "missing.json"))).rejects.toThrow(
+      /Unable to read evidence bundle/u,
+    );
+
+    const badJsonPath = join(srcRepo, ".ascout", "bad-json.json");
+    writeFileSync(badJsonPath, "{bad");
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/valid JSON/u);
+    writeFileSync(badJsonPath, "[]");
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/conforming v1/u);
+    writeFileSync(badJsonPath, JSON.stringify({ ...exported, extra: 1 }));
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/conforming v1/u);
+
+    for (const override of [
+      { bundle_format: "other" },
+      { exported_at: 123 },
+      { integrity_scope: "external" },
+      { disclosure: 99 },
+      { bundle_sha256: 42 },
+      { bundle_sha256: "short" },
+      { objects: [] },
+    ]) {
+      writeFileSync(badJsonPath, JSON.stringify({ ...exported, ...override }));
+      await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/header fields/u);
+    }
+
+    writeFileSync(badJsonPath, JSON.stringify({ ...exported, manifest: { bad: true } }));
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/manifest is missing/u);
+
+    writeFileSync(badJsonPath, JSON.stringify({ ...exported, bundle_sha256: "0".repeat(64) }));
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/bundle_sha256/u);
+
+    const makeResignedBundle = (patch: Partial<typeof exported>): string => {
+      const merged = { ...exported, ...patch };
+      const body = {
+        bundle_format: merged.bundle_format,
+        exported_at: merged.exported_at,
+        integrity_scope: merged.integrity_scope,
+        disclosure: merged.disclosure,
+        manifest: merged.manifest,
+        objects: merged.objects,
+      };
+      const signed = { ...body, bundle_sha256: canonicalAssuranceSha256V1(body) };
+      writeFileSync(badJsonPath, JSON.stringify(signed));
+      return badJsonPath;
+    };
+
+    makeResignedBundle({ manifest: { ...exported.manifest, manifest_sha256: "f".repeat(64) } });
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/manifest_sha256/u);
+
+    for (const badObjects of [
+      { bad_key: { encoding: "base64", sha256: "bad_key", data: "" } },
+      { [dupA.payload_sha256]: "not-an-object" },
+      { [dupA.payload_sha256]: { encoding: "base64", sha256: dupA.payload_sha256, data: "", extra: 1 } },
+      { [dupA.payload_sha256]: { encoding: "utf8", sha256: dupA.payload_sha256, data: "" } },
+      { [dupA.payload_sha256]: { encoding: "base64", sha256: "0".repeat(64), data: "" } },
+      { [dupA.payload_sha256]: { encoding: "base64", sha256: dupA.payload_sha256, data: 123 as unknown as string } },
+    ]) {
+      makeResignedBundle({ objects: badObjects as unknown as typeof exported.objects });
+      await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/invalid object entry/u);
+    }
+
+    makeResignedBundle({
+      objects: {
+        ...exported.objects,
+        [dupA.payload_sha256]: {
+          encoding: "base64",
+          sha256: dupA.payload_sha256,
+          data: Buffer.from("tampered").toString("base64"),
+        },
+      },
+    });
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/failed SHA-256/u);
+
+    const payloadOnly = { [dupA.payload_sha256]: exported.objects[dupA.payload_sha256]! };
+    makeResignedBundle({ objects: {} });
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/missing payload object/u);
+
+    makeResignedBundle({ objects: payloadOnly });
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/missing artifact/u);
+
+    const { manifest_sha256: _ignoredSha, ...bodyWithoutSha } = exported.manifest;
+    const badArtifactLenBody = {
+      ...bodyWithoutSha,
+      artifacts: [{ ...dupA.artifacts[0]!, byte_length: dupA.artifacts[0]!.byte_length + 1 }],
+    };
+    makeResignedBundle({
+      manifest: {
+        ...badArtifactLenBody,
+        manifest_sha256: canonicalAssuranceSha256V1(badArtifactLenBody),
+      },
+    });
+    await expect(importEvidenceBundleV1(dstRepo, badJsonPath, { skipLock: true })).rejects.toThrow(/byte_length mismatch/u);
+
+    // Valid import via CLI terminal mode, then idempotent re-import via JSON mode.
+    ioErr.length = 0;
+    expect(await runEvidenceCommandV1(dstRepo, parseEvidenceSubcommandArgsV1(["import", bundlePath]), io)).toBe(0);
+    expect(ioErr.join("")).toContain(`imported ${dupA.evidence_id}`);
+    expect(verifyEvidenceV1(dstRepo, dupA.evidence_id).status).toBe("CONTENT_INTEGRITY_VERIFIED");
+
+    ioOut.length = 0;
+    expect(
+      await runEvidenceCommandV1(dstRepo, parseEvidenceSubcommandArgsV1(["import", bundlePath, "--format", "json"]), io),
+    ).toBe(0);
+    expect(JSON.parse(ioOut.join(""))).toMatchObject({
+      evidence_id: dupA.evidence_id,
+      imported_objects: 0,
+      already_present: true,
+    });
+
+    // Conflict rejection: conflicting intact ID and corrupt ID.
+    const conflictRepo = makeGitRepo();
+    await recordEvidenceV1(conflictRepo, {
+      kind: "check",
+      verdict: "FAIL",
+      exit_code: 1,
+      summary: "different payload",
+      payload: { different: true },
+      evidence_id: dupA.evidence_id,
+      skipLock: true,
+    });
+    await expect(importEvidenceBundleV1(conflictRepo, bundlePath, { skipLock: true })).rejects.toThrow(
+      /different manifest_sha256/u,
+    );
+    writeFileSync(evidenceManifestPathV1(conflictRepo, dupA.evidence_id), "{corrupt");
+    await expect(importEvidenceBundleV1(conflictRepo, bundlePath, { skipLock: true })).rejects.toThrow(
+      /Refusing to import over corrupt/u,
+    );
+
+    // Concurrent writers: CAS object deduplication & fail-closed lock serialization across record + prune.
+    const concurrentCas = await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        Promise.resolve(putCasObjectV1(dstRepo, index % 2 === 0 ? "concurrent-same" : `unique-${index}`)),
+      ),
+    );
+    expect(concurrentCas.some((r) => r.already_present)).toBe(true);
+
+    const lockResults = await Promise.allSettled([
+      recordEvidenceV1(srcRepo, {
+        kind: "test",
+        verdict: "PASS",
+        exit_code: 0,
+        summary: "concurrent record",
+        payload: { seq: 1 },
+      }),
+      pruneEvidenceV1(srcRepo, { keepLast: 10 }),
+    ]);
+    expect(
+      lockResults.some((r) => r.status === "fulfilled"),
+      JSON.stringify(lockResults, (_k, v) => (v instanceof Error ? { name: v.name, message: v.message } : v)),
+    ).toBe(true);
+    expect(existsSync(join(srcRepo, ".ascout", "run.lock"))).toBe(false);
+    expect(verifyEvidenceV1(srcRepo, "all").status).toBe("CONTENT_INTEGRITY_VERIFIED");
+
+    // Unit branch coverage for releaseRunLockSafelyV1 (transient busy retry, exhaustion, non-busy errors).
+    let transientCalls = 0;
+    await expect(
+      releaseRunLockSafelyV1(
+        {
+          release: async () => {
+            transientCalls += 1;
+            if (transientCalls === 1) throw new RunLockError("run_lock_recovery_busy", "busy");
+          },
+        },
+        { maxAttempts: 3, retryDelayMs: 2 },
+      ),
+    ).resolves.toBeUndefined();
+    expect(transientCalls).toBe(2);
+
+    await expect(
+      releaseRunLockSafelyV1(
+        {
+          release: async () => {
+            throw new RunLockError("run_lock_recovery_busy", "still busy");
+          },
+        },
+        { maxAttempts: 2, retryDelayMs: 1 },
+      ),
+    ).rejects.toMatchObject({ code: "run_lock_recovery_busy" });
+
+    await expect(
+      releaseRunLockSafelyV1({
+        release: async () => {
+          throw new RunLockError("run_lock_ownership_lost", "lost");
+        },
+      }),
+    ).rejects.toMatchObject({ code: "run_lock_ownership_lost" });
+
+    await expect(
+      releaseRunLockSafelyV1({
+        release: async () => {
+          throw new Error("plain io failure");
+        },
+      }),
+    ).rejects.toThrow("plain io failure");
   }, 240_000);
 });

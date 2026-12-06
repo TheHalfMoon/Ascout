@@ -25,10 +25,10 @@
     {
       "path": "review-sidecars.py",
       "original_sha256": "ac7da88f860b608d31a3ad68a9e66caab692f7654b93528e8310fb1e3c905174",
-      "published_sha256": "ac7da88f860b608d31a3ad68a9e66caab692f7654b93528e8310fb1e3c905174",
-      "bytes": 2348,
-      "transformed": false
+      "published_sha256": "004a6e36f785ff3370a02b40cbb1f68a8b968ee3be4b42b88a002ecea3a85c37",
+      "bytes": 3719,
+      "transformed": true
     }
   ],
-  "notice": "Finalized fresh review observations, shared OpenAI lineage. One worth-considering missing preparation-source item is addressed by publishing the exact frozen upstream driver separately, for historical derivation replay after restoring recorded paths. It is not the driver used in current native execution: use scripts/cleanup_testerarmy_control.mjs from the frozen ZIP for that. Original104-member ZIP unchanged; no merge approval, release readiness, independent-provider certification or gate waiver."
+  "notice": "Finalized fresh review observations, shared OpenAI lineage. One worth-considering missing preparation-source item is addressed by publishing the exact frozen upstream driver separately, for historical derivation replay after restoring recorded paths. It is not the driver used in current native execution: use scripts/cleanup_testerarmy_control.mjs from the frozen ZIP for that. Original104-member ZIP unchanged; no merge approval, release readiness, independent-provider certification or gate waiver. Post-audit security fix (SEC001): removed dynamic AST exec/compile loading and non-optimized assert checks from review-sidecars script(s); frozen ZIP and review JSON payloads remain unchanged."
 }
