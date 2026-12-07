@@ -7,7 +7,10 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ensureChromiumInstalled } from "../src/browser/playwright-adapter.js";
+import {
+  buildPlaywrightLaunchOptionsV1,
+  resolveBrowserLaunchTargetV1,
+} from "../src/browser/playwright-adapter.js";
 import { runCli } from "../src/cli.js";
 import { sha256HexV1 } from "../src/evidence/cas-store.js";
 import { recordEvidenceV1 } from "../src/evidence/manifest.js";
@@ -1225,7 +1228,7 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
   }, 120_000);
 
   it("pairs in Chromium via HttpOnly cookie, inspects evidence, and triggers controlled execution", async () => {
-    ensureChromiumInstalled();
+    const target = resolveBrowserLaunchTargetV1();
     const { chromium } = await import("playwright");
     const repo = makeGitRepo("ascout-serve-pw-");
     const pngArtBytes = Buffer.from(
@@ -1256,8 +1259,7 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
 
     const stderrLines: string[] = [];
     const browser = await chromium.launch({
-      headless: true,
-      chromiumSandbox: true,
+      ...buildPlaywrightLaunchOptionsV1(target, { headless: true }),
       args: ["--disable-dev-shm-usage", "--disable-gpu"],
     });
     try {
