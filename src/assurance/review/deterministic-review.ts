@@ -1,6 +1,18 @@
 import { createHash } from "node:crypto";
 import { extname } from "node:path";
 
+import {
+  extractRustTestLineRangesV1,
+  findGateSuppressionIssuesV1,
+  findHardcodedBenchmarkIssuesV1,
+  findHiddenBidiAndPromptInjectionIssuesV1,
+  findJsTsTestIssuesV1,
+  findProductionStubIssuesV1,
+  findPythonTestIssuesV1,
+  findRustTestIssuesV1,
+  isLineInRangesV1,
+  type StructuralIssueV1,
+} from "../ast/structural-parser.js";
 import { ASCOUT_PACKAGE_VERSION } from "../../version.js";
 import { escapeTerminalText } from "../../terminal-text.js";
 
@@ -632,6 +644,27 @@ export function extractSwitchCaseLabelV2(rawLine: string): string | null {
   return null;
 }
 
+function emitChangedStructuralIssuesV2(
+  out: DeterministicReviewFindingV2[],
+  rawLines: readonly string[],
+  changed: ReadonlySet<number>,
+  issues: readonly StructuralIssueV1[],
+  filePath: string,
+): void {
+  for (const issue of issues) {
+    if (!changed.has(issue.line)) continue;
+    addFinding(out, rawLines, {
+      rule_id: issue.rule_id,
+      severity: issue.severity,
+      validation_status: issue.validation_status,
+      path: filePath,
+      line: issue.line,
+      message: issue.message,
+      remediation: issue.remediation,
+    });
+  }
+}
+
 function reviewJsTsFile(
   file: DeterministicReviewFileInputV2,
   content: string,
@@ -857,6 +890,22 @@ function reviewJsTsFile(
       }
     }
   }
+  // REV013, REV014, REV015, REV017: Structural test/stub/benchmark accountability checks.
+  emitChangedStructuralIssuesV2(out, rawLines, changed, findJsTsTestIssuesV1(content, stripped), file.path);
+  emitChangedStructuralIssuesV2(
+    out,
+    rawLines,
+    changed,
+    findProductionStubIssuesV1("js_ts", file.path, rawLines, strippedLines),
+    file.path,
+  );
+  emitChangedStructuralIssuesV2(
+    out,
+    rawLines,
+    changed,
+    findHardcodedBenchmarkIssuesV1(file.path, rawLines, stripped),
+    file.path,
+  );
 }
 
 function reviewPythonFile(
@@ -944,6 +993,22 @@ function reviewPythonFile(
       }
     }
   }
+  const strippedPy = codeLines.join("\n");
+  emitChangedStructuralIssuesV2(out, rawLines, changed, findPythonTestIssuesV1(strippedPy), file.path);
+  emitChangedStructuralIssuesV2(
+    out,
+    rawLines,
+    changed,
+    findProductionStubIssuesV1("python", file.path, rawLines, codeLines),
+    file.path,
+  );
+  emitChangedStructuralIssuesV2(
+    out,
+    rawLines,
+    changed,
+    findHardcodedBenchmarkIssuesV1(file.path, rawLines, strippedPy),
+    file.path,
+  );
 }
 
 function reviewRustFile(
@@ -952,15 +1017,26 @@ function reviewRustFile(
   out: DeterministicReviewFindingV2[],
 ): void {
   const rawLines = content.split("\n");
-  const codeLines = stripRustCommentsAndStringsV2(content).split("\n");
+  const strippedRust = stripRustCommentsAndStringsV2(content);
+  const codeLines = strippedRust.split("\n");
   const changed = buildChangedLineSet(
     file.changed_new_line_ranges,
     rawLines.length,
     file.change_kind === "added" || file.change_kind === "untracked",
   );
+  emitChangedStructuralIssuesV2(out, rawLines, changed, findRustTestIssuesV1(strippedRust), file.path);
   if (isTestFilePath(file.path)) return;
+  const rustTestRanges = extractRustTestLineRangesV1(strippedRust);
+  emitChangedStructuralIssuesV2(
+    out,
+    rawLines,
+    changed,
+    findProductionStubIssuesV1("rust", file.path, rawLines, codeLines, rustTestRanges),
+    file.path,
+  );
 
   for (const lineNo of changed) {
+    if (isLineInRangesV1(lineNo, rustTestRanges)) continue;
     const code = codeLines[lineNo - 1]!;
     const raw = rawLines[lineNo - 1]!;
     const windowCode = [code, codeLines[lineNo] ?? "", codeLines[lineNo + 1] ?? ""].join(" ");
@@ -1102,6 +1178,15 @@ export function runDeterministicReviewV2(input: DeterministicReviewInputV2): Det
       continue;
     }
     reviewedFiles.push(file.path);
+
+    const rawLines = file.content.split("\n");
+    const fileChanged = buildChangedLineSet(
+      file.changed_new_line_ranges,
+      rawLines.length,
+      file.change_kind === "added" || file.change_kind === "untracked",
+    );
+    emitChangedStructuralIssuesV2(findings, rawLines, fileChanged, findGateSuppressionIssuesV1(file.path, rawLines), file.path);
+    emitChangedStructuralIssuesV2(findings, rawLines, fileChanged, findHiddenBidiAndPromptInjectionIssuesV1(rawLines), file.path);
 
     if (ext === ".json") {
       const jsonIssue = inspectJsonTextV2(file.content);

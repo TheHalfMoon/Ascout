@@ -14,6 +14,7 @@ import {
   runSecurityReconV1,
   type AttackSurfaceKindV1,
   type OmittedSecurityFileV1,
+  type SecurityReconShardV1,
 } from "./audit-recon.js";
 import {
   runSecurityRulesV1,
@@ -83,6 +84,7 @@ export interface SecurityAuditOptionsV1 {
   readonly signal?: AbortSignal;
   readonly maxFileBytes?: number;
   readonly maxFiles?: number;
+  readonly shard?: SecurityReconShardV1;
   readonly deps?: SecurityAuditDepsV1;
 }
 
@@ -208,6 +210,7 @@ export async function runSecurityAuditV1(
   const recon = runSecurityReconV1(sourceRoot, {
     ...(options.maxFileBytes === undefined ? {} : { maxFileBytes: options.maxFileBytes }),
     ...(options.maxFiles === undefined ? {} : { maxFiles: options.maxFiles }),
+    ...(options.shard === undefined ? {} : { shard: options.shard }),
   });
   const mergedFindings: SecurityAuditFindingV1[] = [...runSecurityRulesV1(recon.scanned_files)];
   const limitations: string[] = [
@@ -281,6 +284,9 @@ export async function runSecurityAuditV1(
     };
   }
 
+  if (options.shard !== undefined) {
+    limitations.push(`Sharded security scan executed slice ${options.shard.index}/${options.shard.total}.`);
+  }
   if (recon.omitted_files.length > 0) {
     limitations.push(`${recon.omitted_files.length} file(s) were omitted (symlink, binary, oversized, or cap exceeded).`);
   }

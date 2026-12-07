@@ -2,7 +2,17 @@ import { createHash } from "node:crypto";
 import { basename } from "node:path";
 
 import type { ScannedSecurityFileV1 } from "./audit-recon.js";
+import {
+  extractRustTestLineRangesV1,
+  findHiddenBidiAndPromptInjectionIssuesV1,
+  isLineInRangesV1,
+  type LineRangeV1,
+} from "../ast/structural-parser.js";
 import { stripRustCommentsAndStringsV2 } from "../review/deterministic-review.js";
+import {
+  collectLockfilePackagesForFileV1,
+  matchOfflineOsvAdvisoriesV1,
+} from "./supply-chain.js";
 
 export type SecuritySeverityV1 = "critical" | "high" | "medium" | "low";
 export type SecurityConfidenceV1 = "high" | "medium";
@@ -51,6 +61,9 @@ export const SECURITY_RULES_CATALOG_V1: readonly SecurityRuleDefinitionV1[] = [
   { rule_id: "SEC018", name: "Insecure cookie or framework default", cwe: "CWE-614", severity: "medium", summary: "Insecure SameSite=None cookie without Secure flag, or production web app debug mode enabled." },
   { rule_id: "SEC019", name: "Weak password hashing / credential storage", cwe: "CWE-916", severity: "high", summary: "Fast unsalted digest (MD5/SHA-1/SHA-256) applied directly to password or passphrase input." },
   { rule_id: "SEC020", name: "Resource exhaustion or destructive filesystem sink", cwe: "CWE-400", severity: "high", summary: "Request-controlled RegExp construction (ReDoS) or request-controlled recursive deletion." },
+  { rule_id: "SEC021", name: "Hidden Unicode BiDi or prompt-injection directive", cwe: "CWE-116", severity: "high", summary: "Invisible bidirectional Trojan Source control characters or embedded prompt-injection override text." },
+  { rule_id: "SEC022", name: "Insecure CI permissions or floating container tag", cwe: "CWE-276", severity: "medium", summary: "GitHub Actions workflow omits explicit permissions block, or Dockerfile uses unpinned :latest tag." },
+  { rule_id: "SEC023", name: "Lockfile integrity gap or offline OSV advisory", cwe: "CWE-1395", severity: "medium", summary: "Cargo/pnpm/yarn lockfile uses unencrypted URL, omits integrity checksum, or matches offline OSV catalog." },
 ];
 
 const SEVERITY_RANK: Readonly<Record<SecuritySeverityV1, number>> = {
@@ -289,12 +302,17 @@ function pushFinding(
   });
 }
 
-function scanSecretsInFile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1[]): void {
+function scanSecretsInFile(
+  file: ScannedSecurityFileV1,
+  out: SecurityAuditFindingV1[],
+  rustTestRanges: readonly LineRangeV1[],
+): void {
   if (isTestOrFixturePath(file.path)) return;
   const lines = file.content.split("\n");
   for (let idx = 0; idx < lines.length; idx += 1) {
     const rawLine = lines[idx]!;
     const lineNo = idx + 1;
+    if (file.category === "rust" && isLineInRangesV1(lineNo, rustTestRanges)) continue;
     const matchedKnownValues = new Set<string>();
     for (const pattern of KNOWN_SECRET_PATTERNS) {
       for (const m of rawLine.matchAll(pattern.regex)) {
@@ -735,7 +753,11 @@ function scanPythonFile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1
   }
 }
 
-function scanRustFile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1[]): void {
+function scanRustFile(
+  file: ScannedSecurityFileV1,
+  out: SecurityAuditFindingV1[],
+  rustTestRanges: readonly LineRangeV1[],
+): void {
   if (isTestOrFixturePath(file.path)) return;
   const rawLines = file.content.split("\n");
   const codeLines = stripRustCommentsAndStringsV2(file.content).split("\n");
@@ -743,6 +765,7 @@ function scanRustFile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1[]
     const code = codeLines[idx]!;
     const raw = rawLines[idx]!;
     const lineNo = idx + 1;
+    if (isLineInRangesV1(lineNo, rustTestRanges)) continue;
     const windowCode = [code, codeLines[idx + 1] ?? "", codeLines[idx + 2] ?? ""].join(" ");
     const windowRaw = [raw, rawLines[idx + 1] ?? "", rawLines[idx + 2] ?? ""].join(" ");
 
@@ -880,6 +903,20 @@ function scanGitHubWorkflow(file: ScannedSecurityFileV1, out: SecurityAuditFindi
       });
     }
   }
+  if (!/^[ \t]*permissions[ \t]*:/mu.test(file.content)) {
+    pushFinding(out, {
+      rule_id: "SEC022",
+      cwe: "CWE-276",
+      severity: "medium",
+      confidence: "high",
+      category: "ci_supply_chain",
+      path: file.path,
+      line: 1,
+      message: "GitHub Actions workflow omits explicit least-privilege permissions block.",
+      excerpt: lines[0]!,
+      remediation: "Declare explicit top-level or job-level permissions (e.g., permissions: { contents: read }).",
+    });
+  }
 }
 
 function hasPipedRemoteShell(trimmed: string): boolean {
@@ -908,6 +945,20 @@ function scanDockerfile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1
       hasFrom = true;
       hasNonRootUser = false;
       fromLine = lineNo;
+      if (/^FROM\s+\S+:latest(?:\s|$)/iu.test(trimmed)) {
+        pushFinding(out, {
+          rule_id: "SEC022",
+          cwe: "CWE-276",
+          severity: "medium",
+          confidence: "high",
+          category: "container",
+          path: file.path,
+          line: lineNo,
+          message: "Dockerfile base image uses mutable :latest tag instead of pinned digest or version.",
+          excerpt: raw,
+          remediation: "Pin the base image to an explicit version tag and SHA-256 digest.",
+        });
+      }
     }
     const userMatch = /^USER\s+(\S+)/iu.exec(trimmed);
     if (userMatch !== null) {
@@ -1150,11 +1201,71 @@ function scanDependencyManifest(file: ScannedSecurityFileV1, out: SecurityAuditF
     return;
   }
 
-  if (base === "cargo.lock") {
+  if (base === "cargo.lock" || base === "pnpm-lock.yaml" || base === "yarn.lock") {
+    const pkgs = collectLockfilePackagesForFileV1(file.path, file.content);
+    for (const pkg of pkgs) {
+      if (pkg.resolved_url !== null && /^(?:git\+)?http:\/\//iu.test(pkg.resolved_url)) {
+        pushFinding(out, {
+          rule_id: "SEC023",
+          cwe: "CWE-829",
+          severity: "high",
+          confidence: "high",
+          category: "supply_chain",
+          path: file.path,
+          line: pkg.line,
+          message: `Lockfile entry "${pkg.name}@${pkg.version}" resolves over unencrypted HTTP.`,
+          excerpt: `${pkg.purl} ${pkg.resolved_url}`,
+          remediation: "Regenerate lockfile entries against HTTPS registries.",
+        });
+      }
+      if (pkg.resolved_url !== null && /^registry\+/iu.test(pkg.resolved_url) && pkg.integrity === null) {
+        pushFinding(out, {
+          rule_id: "SEC023",
+          cwe: "CWE-353",
+          severity: "medium",
+          confidence: "high",
+          category: "supply_chain",
+          path: file.path,
+          line: pkg.line,
+          message: `Cargo.lock registry crate "${pkg.name}@${pkg.version}" lacks a cryptographic checksum.`,
+          excerpt: pkg.purl,
+          remediation: "Regenerate Cargo.lock so every crates.io dependency carries a SHA-256 checksum.",
+        });
+      }
+    }
+    for (const match of matchOfflineOsvAdvisoriesV1(pkgs)) {
+      pushFinding(out, {
+        rule_id: "SEC023",
+        cwe: "CWE-1395",
+        severity: match.advisory.severity,
+        confidence: "high",
+        category: "supply_chain",
+        path: file.path,
+        line: match.package.line,
+        message: `Offline OSV advisory ${match.advisory.id} for "${match.package.name}@${match.package.version}": ${match.advisory.summary}`,
+        excerpt: match.package.purl,
+        remediation: `Upgrade "${match.package.name}" to >= ${match.advisory.fixed} and regenerate the lockfile.`,
+      });
+    }
     return;
   }
 
   // requirements*.txt
+  const reqPackages = collectLockfilePackagesForFileV1(file.path, file.content);
+  for (const match of matchOfflineOsvAdvisoriesV1(reqPackages)) {
+    pushFinding(out, {
+      rule_id: "SEC023",
+      cwe: "CWE-1395",
+      severity: match.advisory.severity,
+      confidence: "high",
+      category: "supply_chain",
+      path: file.path,
+      line: match.package.line,
+      message: `Offline OSV advisory ${match.advisory.id} for "${match.package.name}@${match.package.version}": ${match.advisory.summary}`,
+      excerpt: match.package.purl,
+      remediation: `Upgrade "${match.package.name}" to >= ${match.advisory.fixed}.`,
+    });
+  }
   const lines = file.content.split("\n");
   for (let idx = 0; idx < lines.length; idx += 1) {
     const trimmed = lines[idx]!.trim();
@@ -1187,13 +1298,35 @@ export function sortSecurityFindingsV1(findings: SecurityAuditFindingV1[]): Secu
   });
 }
 
+function scanTrojanAndPromptInjection(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1[]): void {
+  if (isTestOrFixturePath(file.path)) return;
+  const rawLines = file.content.split("\n");
+  for (const issue of findHiddenBidiAndPromptInjectionIssuesV1(rawLines)) {
+    pushFinding(out, {
+      rule_id: "SEC021",
+      cwe: "CWE-116",
+      severity: "high",
+      confidence: "high",
+      category: "input_validation",
+      path: file.path,
+      line: issue.line,
+      message: issue.message,
+      excerpt: rawLines[issue.line - 1]!,
+      remediation: issue.remediation,
+    });
+  }
+}
+
 export function runSecurityRulesV1(files: readonly ScannedSecurityFileV1[]): readonly SecurityAuditFindingV1[] {
   const findings: SecurityAuditFindingV1[] = [];
   for (const file of files) {
-    scanSecretsInFile(file, findings);
+    const rustTestRanges =
+      file.category === "rust" ? extractRustTestLineRangesV1(stripRustCommentsAndStringsV2(file.content)) : [];
+    scanSecretsInFile(file, findings, rustTestRanges);
+    scanTrojanAndPromptInjection(file, findings);
     if (file.category === "js_ts") scanJsTsFile(file, findings);
     else if (file.category === "python") scanPythonFile(file, findings);
-    else if (file.category === "rust") scanRustFile(file, findings);
+    else if (file.category === "rust") scanRustFile(file, findings, rustTestRanges);
     else if (file.category === "github_workflow") scanGitHubWorkflow(file, findings);
     else if (file.category === "dockerfile") scanDockerfile(file, findings);
     else if (file.category === "mcp_config") scanMcpConfig(file, findings);
