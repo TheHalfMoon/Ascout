@@ -24,8 +24,9 @@
  *   captured on every session for evidence binding.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { createRequire } from "node:module";
+import { win32 as win32Path } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright";
 import {
   createActionResponse,
@@ -132,6 +133,91 @@ export function assertPinnedPlaywrightVersion(actual: unknown): void {
       `refusing Playwright ${String(actual)}: this wedge pins exactly ${PINNED_PLAYWRIGHT_VERSION}`,
     );
   }
+}
+
+export const SUPPORTED_BROWSER_CHANNELS = ["chromium", "msedge"] as const;
+export type SupportedBrowserChannelV1 = (typeof SUPPORTED_BROWSER_CHANNELS)[number];
+
+export interface BrowserLaunchTargetV1 {
+  readonly executablePath: string;
+  readonly launchChannel?: "msedge";
+  readonly source: "playwright_bundled" | "system_msedge";
+}
+
+function defaultIsRegularBrowserBinaryV1(candidatePath: string): boolean {
+  const st = lstatSync(candidatePath, { bigint: true, throwIfNoEntry: false });
+  return st !== undefined && !st.isSymbolicLink() && st.isFile();
+}
+
+/**
+ * Resolves the browser binary to launch while always preserving `chromiumSandbox: true`:
+ * prefers Playwright's bundled Chromium when present, and falls back to signed Microsoft Edge
+ * on Windows (`channel: "msedge"`) when Playwright's local Chromium download is absent or
+ * `ASCOUT_BROWSER_CHANNEL=msedge` is set.
+ */
+export function resolveBrowserLaunchTargetV1(
+  loadedPw: typeof import("playwright") | null = playwright,
+  options: {
+    readonly platform?: NodeJS.Platform;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly isRegularFileFn?: (candidatePath: string) => boolean;
+  } = {},
+): BrowserLaunchTargetV1 {
+  const chromium = chromiumOrThrowV1(loadedPw);
+  assertPinnedPlaywrightVersion(loadedPlaywrightVersion());
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const isRegularFile = options.isRegularFileFn ?? defaultIsRegularBrowserBinaryV1;
+
+  const rawChannel = env.ASCOUT_BROWSER_CHANNEL?.trim();
+  if (rawChannel !== undefined && rawChannel !== "" && rawChannel !== "chromium" && rawChannel !== "msedge") {
+    throw new Error(`Unsupported ASCOUT_BROWSER_CHANNEL: "${rawChannel}"; expected "chromium" or "msedge".`);
+  }
+
+  const bundledPath = chromium.executablePath();
+  if (rawChannel !== "msedge" && isRegularFile(bundledPath)) {
+    return { executablePath: bundledPath, source: "playwright_bundled" };
+  }
+  if (rawChannel === "chromium") {
+    throw new Error(
+      `Chromium for Playwright ${PINNED_PLAYWRIGHT_VERSION} is not installed; install it with \`npx playwright install chromium\``,
+    );
+  }
+
+  if (platform === "win32") {
+    const prefixes = [
+      env["PROGRAMFILES(X86)"],
+      env.PROGRAMFILES,
+      "C:\\Program Files (x86)",
+      "C:\\Program Files",
+    ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+    const seen = new Set<string>();
+    for (const prefix of prefixes) {
+      const candidate = win32Path.join(prefix, "Microsoft", "Edge", "Application", "msedge.exe");
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      if (isRegularFile(candidate)) {
+        return { executablePath: candidate, launchChannel: "msedge", source: "system_msedge" };
+      }
+    }
+  }
+
+  throw new Error(
+    `Chromium for Playwright ${PINNED_PLAYWRIGHT_VERSION} is not installed; install it with \`npx playwright install chromium\``,
+  );
+}
+
+export function buildPlaywrightLaunchOptionsV1(
+  target: BrowserLaunchTargetV1,
+  options: { readonly headless: boolean } | null,
+): { readonly headless: boolean; readonly chromiumSandbox: true; readonly channel?: "msedge" } {
+  return {
+    headless: options?.headless ?? true,
+    // Playwright launches Chromium with --no-sandbox unless told otherwise. A renderer exploit
+    // on a page under test must stay inside the sandbox, not run as the developer.
+    chromiumSandbox: true,
+    ...(target.launchChannel === undefined ? {} : { channel: target.launchChannel }),
+  };
 }
 
 /**
@@ -448,14 +534,9 @@ export async function launchPlaywrightSession(
 ): Promise<PlaywrightRuntime> {
   // First, so a missing engine says so plainly instead of failing inside the version check.
   const chromium = chromiumOrThrowV1(playwright);
-  assertPinnedPlaywrightVersion(loadedPlaywrightVersion());
-  const executable_path = ensureChromiumInstalled();
-  const browser: Browser = await chromium.launch({
-    headless: options?.headless ?? true,
-    // Playwright launches Chromium with --no-sandbox unless told otherwise. A renderer exploit
-    // on a page under test must stay inside the sandbox, not run as the developer.
-    chromiumSandbox: true,
-  });
+  const target = resolveBrowserLaunchTargetV1(playwright);
+  const executable_path = target.executablePath;
+  const browser: Browser = await chromium.launch(buildPlaywrightLaunchOptionsV1(target, options));
   let browser_version: string;
   let context: BrowserContext;
   let page: Page;

@@ -16,14 +16,16 @@ None of the MCP tools execute arbitrary repository build/test scripts:
 
 | Tool | Timeout | What It Returns | `assurance` Contract |
 | --- | --- | --- | --- |
-| `ascout_review` | 120s | Deterministic diff review (`REV001–REV012`) | `COMPLETE`, `FINDINGS`, `DRIFT`, or `INCOMPLETE` |
-| `ascout_security` | 600s | Static audit (`SEC001–SEC020`) + optional pinned Gitleaks | `COMPLETE`, `FINDINGS`, `DRIFT`, or `INCOMPLETE` |
+| `ascout_review` | 120s | Deterministic diff review (`REV001–REV018`) | `COMPLETE`, `FINDINGS`, `DRIFT`, or `INCOMPLETE` |
+| `ascout_security` | 600s | Static audit (`SEC001–SEC023`) + optional pinned Gitleaks | `COMPLETE`, `FINDINGS`, `DRIFT`, or `INCOMPLETE` |
 | `ascout_doctor` | 60s | Toolchain, stack, and repository diagnostic | Always `NONE` |
 | `ascout_test_plan` | 5s | Default deterministic test profile plan (executes nothing) | Always `NONE` |
 | `ascout_policy` | 5s | Working-tree `.github/ascout-policy.json` preview | Always `NONE` |
 | `ascout_last_check` | 60s | Latest `.ascout` check receipt vs current source state | Always `NONE` |
 | `ascout_evidence` | 15s | Stored CAS evidence ledger + SHA-256 integrity status | Always `NONE` |
 | `ascout_release` | 30s | Read-only release readiness across stored CAS evidence | Always `NONE` |
+| `ascout_sbom` | 15s | Deterministic CycloneDX 1.5 SBOM, SPDX license summary, and offline OSV matches | Always `NONE` |
+| `ascout_capabilities` | 5s | Supported claim predicates, rules, provenance formats, and integrations | Always `NONE` |
 
 ---
 
@@ -45,9 +47,19 @@ Local CLI discovery and stdio MCP protocol round-trips were verified in an isola
 
 ---
 
-## 3. Drop-In Configuration Examples
+## 3. Automated Scaffolding & Drop-In Configuration Examples
 
-Replace `/path/to/Ascout/dist/cli.js` (or `npx --no-install ascout` in a workspace where Ascout is installed) and `/path/to/repo` as appropriate.
+Run non-destructive setup directly from your repository root using portable `npx --no-install ascout mcp` entries (no machine-specific absolute paths):
+
+```sh
+ascout init --agent all --hooks --ci
+```
+
+To configure a single coding agent (`claude`, `codex`, `cursor`, `gemini`, `opencode`, or `antigravity`):
+
+```sh
+ascout init --agent claude
+```
 
 ### Claude Code / Cursor (`.mcp.json` / `.cursor/mcp.json`)
 
@@ -106,6 +118,6 @@ cwd = "/path/to/repo"
 ## 4. Recommended Agent Verification Loop
 
 1. **Before claiming completion:** Run `ascout check --sandbox` followed by `ascout evidence record --from-run latest`, run `ascout review --base main` and `ascout security` (and `ascout browser --record` / `ascout runtime --record` when applicable).
-2. **Emit structured claims:** Have the agent declare explicit `ClaimPredicateKindV1` assertions (`files_changed`, `build_succeeded`, `tests_passed`, `security_clean`, `security_vulnerability_fixed`, `browser_verified`, `api_endpoint_verified`, `desktop_app_launched`, `installer_verified`, `artifact_matches_manifest`, `regression_resolved`, `feature_implemented`, `no_regressions`, `runtime_healthy`, `evidence_recorded`).
-3. **Bind and verify:** Execute `ascout verify --claims <file> --record --format json` followed by `ascout release --record --format json`.
+2. **Emit structured claims:** Have the agent declare explicit `ClaimPredicateKindV1` assertions (`files_changed`, `files_created`, `files_deleted`, `tests_passed`, `no_regressions`, `security_clean`, `security_vulnerability_fixed`, `browser_verified`, `runtime_healthy`, `evidence_recorded`, `build_succeeded`, `feature_implemented`, `desktop_app_launched`, `api_endpoint_verified`, `installer_verified`, `artifact_matches_manifest`, `regression_resolved`, `dependencies_installed`, `benchmark_verified`, `git_commit_verified`, `pull_request_verified`, `ci_verified`, `deployment_verified`, `project_completed` — all 24 canonical v0.5 predicate kinds).
+3. **Bind, attest, and verify:** Execute `ascout verify --claims <file> --record --format json`, `ascout evidence attest latest`, and `ascout release --record --format json`.
 4. **Honest reporting:** If `verify` or `release` returns exit `4` (`INCOMPLETE`) or `1` (`REFUTED` / `BLOCKED`), never summarize the run as complete.

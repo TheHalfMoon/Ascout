@@ -1,15 +1,26 @@
 import { lstatSync, opendirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative, isAbsolute, sep } from "node:path";
 
-import { sanitizeAssuranceErrorV1 } from "../assurance/verify/claim-verifier.js";
+import { sanitizeAssuranceErrorV1, CLAIM_PREDICATE_KINDS } from "../assurance/verify/claim-verifier.js";
+import {
+  auditLocalSpdxLicensesV1,
+  collectLockfilePackagesForFileV1,
+  generateCycloneDxSbomV1,
+  matchOfflineOsvAdvisoriesV1,
+  type CycloneDxSbomV1,
+  type OfflineOsvMatchV1,
+  type SpdxLicenseAuditV1,
+} from "../assurance/security/supply-chain.js";
 import { composeSourceState } from "../check.js";
 import { type CommandResultV1 } from "../command-functions.js";
 import { canonicalRepositoryRoot } from "../discovery.js";
+import { AGENT_INTEGRATION_TARGETS } from "../integrations/scaffold.js";
 import {
   listEvidenceManifestsV1,
   verifyEvidenceV1,
   type EvidenceManifestV1,
 } from "../evidence/manifest.js";
+import { ASCOUT_PACKAGE_VERSION } from "../version.js";
 import { DEFAULT_POLICY_PATH } from "../github/policy.js";
 import { loadPrPolicyV1 } from "../github/publish.js";
 import { refuseUnsupportedRepository } from "../git.js";
@@ -339,4 +350,99 @@ export async function computeReleaseToolV1(root: string): Promise<CommandResultV
   } catch (error) {
     return { kind: "error", exit_code: 2, message: sanitizeAssuranceErrorV1(error, root) };
   }
+}
+
+const MAX_LOCKFILE_READ_BYTES = 16 * 1024 * 1024;
+const LOCKFILE_CANDIDATES = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "Cargo.lock",
+  "requirements.txt",
+] as const;
+
+export interface SbomToolReportV1 {
+  readonly schema_version: 1;
+  readonly kind: "sbom";
+  readonly sbom: CycloneDxSbomV1;
+  readonly licenses: SpdxLicenseAuditV1;
+  readonly offline_advisories: readonly OfflineOsvMatchV1[];
+  readonly offline_advisory_catalog_only: true;
+}
+
+/** `ascout_sbom`: read-only CycloneDX 1.5 SBOM, SPDX license summary, and offline OSV matches. */
+export function computeSbomToolV1(root: string): CommandResultV1<SbomToolReportV1> {
+  try {
+    const canonical = canonicalRepositoryRoot(root);
+    refuseUnsupportedRepository(canonical);
+    const sbom = generateCycloneDxSbomV1(canonical);
+    const licenses = auditLocalSpdxLicensesV1(canonical);
+    const lockPkgs = LOCKFILE_CANDIDATES.flatMap((name) => {
+      const content = readContainedRegularFileV1(canonical, join(canonical, name), MAX_LOCKFILE_READ_BYTES);
+      return content === null ? [] : collectLockfilePackagesForFileV1(name, content);
+    });
+    const offline_advisories = matchOfflineOsvAdvisoriesV1(lockPkgs);
+    return {
+      kind: "report",
+      exit_code: 0,
+      report: Object.freeze({
+        schema_version: 1,
+        kind: "sbom",
+        sbom,
+        licenses,
+        offline_advisories,
+        offline_advisory_catalog_only: true as const,
+      }),
+    };
+  } catch (error) {
+    return { kind: "error", exit_code: 2, message: sanitizeAssuranceErrorV1(error, root) };
+  }
+}
+
+export interface CapabilitiesToolReportV1 {
+  readonly schema_version: 1;
+  readonly kind: "capabilities";
+  readonly ascout_version: string;
+  readonly mcp_protocol_versions: readonly string[];
+  readonly claim_predicate_kinds: readonly string[];
+  readonly claim_classifications: readonly string[];
+  readonly review_rules: "REV001-REV018";
+  readonly security_rules: "SEC001-SEC023";
+  readonly provenance_formats: readonly ["dsse", "sigstore-bundle"];
+  readonly trust_tiers: readonly string[];
+  readonly agent_integrations: readonly string[];
+}
+
+/** `ascout_capabilities`: machine-readable summary of supported predicates, rules, provenance, and integrations. */
+export function computeCapabilitiesToolV1(protocolVersions: readonly string[]): CommandResultV1<CapabilitiesToolReportV1> {
+  return {
+    kind: "report",
+    exit_code: 0,
+    report: Object.freeze({
+      schema_version: 1,
+      kind: "capabilities",
+      ascout_version: ASCOUT_PACKAGE_VERSION,
+      mcp_protocol_versions: Object.freeze([...protocolVersions]),
+      claim_predicate_kinds: CLAIM_PREDICATE_KINDS,
+      claim_classifications: Object.freeze([
+        "VERIFIED",
+        "REFUTED",
+        "INSUFFICIENT_EVIDENCE",
+        "INVALID_EVIDENCE",
+        "STALE_EVIDENCE",
+        "UNSUPPORTED_CLAIM",
+      ]),
+      review_rules: "REV001-REV018",
+      security_rules: "SEC001-SEC023",
+      provenance_formats: Object.freeze(["dsse", "sigstore-bundle"] as const),
+      trust_tiers: Object.freeze([
+        "UNSIGNED",
+        "INTEGRITY_ONLY_EPHEMERAL_KEY",
+        "LOCAL_PINNED_KEY",
+        "ORG_TRUSTED_KEY",
+        "SIGSTORE_VERIFIED",
+      ]),
+      agent_integrations: AGENT_INTEGRATION_TARGETS,
+    }),
+  };
 }

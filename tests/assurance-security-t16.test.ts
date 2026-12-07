@@ -105,7 +105,7 @@ describe("UA-P06-T16 P6 qualification: section 11 hard-zero invariants", () => {
   it("existing_check_test_review_semantic_regression = 0", () => {
     expect(usageText().split("\n")).toEqual([
       "Usage:",
-      "  ascout init",
+      "  ascout init [--agent <target|all>] [--hooks] [--ci]",
       "  ascout doctor [--format json|terminal]",
       "  ascout check [--allow-changed-command-surface] [--clean-env | --sandbox] [--pass-env NAME]... [--format json|agent]",
       "  ascout review [--staged | --commit <ref> | --base <ref> [--head <ref>] | --local-model | --remote-model [--dry-run] | --export-task <path> | --ingest <findings.json>] [--format json|terminal]",

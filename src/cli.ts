@@ -41,6 +41,14 @@ import {
 import { escapeTerminalText } from "./terminal-text.js";
 import { looksInsideGitWorkTreeV1 } from "./assurance/repository-presence.js";
 import { ASCOUT_PACKAGE_VERSION, serveMcpV1 } from "./mcp/server.js";
+import {
+  AGENT_INTEGRATION_TARGETS,
+  isAgentIntegrationTargetV1,
+  scaffoldAgentConfigsV1,
+  scaffoldCiWorkflowV1,
+  scaffoldGitHooksV1,
+  type AgentIntegrationTargetV1,
+} from "./integrations/scaffold.js";
 import { collectPrEvidenceV1 } from "./github/collect.js";
 import { runPrPublishMainV1 } from "./github/publish-run.js";
 import { runPrAiPublishMainV1, runPrAiReviewMainV1 } from "./github/pr-ai-review.js";
@@ -148,6 +156,9 @@ const STAGED_FLAG = "--staged";
 const COMMIT_FLAG = "--commit";
 const BASE_FLAG = "--base";
 const HEAD_FLAG = "--head";
+const AGENT_FLAG = "--agent";
+const HOOKS_FLAG = "--hooks";
+const CI_FLAG = "--ci";
 const CHECK_FORMATS = ["json", "agent"] as const;
 const REVIEW_FORMATS = ["json", "terminal"] as const;
 const TEST_FORMATS = ["json", "terminal"] as const;
@@ -198,6 +209,9 @@ export interface CliInvocation {
   outPath?: string;
   maxFiles?: number;
   shard?: { readonly index: number; readonly total: number };
+  initAgents?: readonly AgentIntegrationTargetV1[];
+  initHooks?: true;
+  initCi?: true;
 }
 
 export class CliUsageError extends Error {
@@ -271,6 +285,9 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
   let commit: string | undefined;
   let base: string | undefined;
   let head: string | undefined;
+  const initAgents: AgentIntegrationTargetV1[] = [];
+  let initHooks = false;
+  let initCi = false;
 
   if (commandToken === "pr-ai-review") {
     if (rest.length !== 0) throw new CliUsageError("ascout pr-ai-review takes no arguments; it reads the workflow's environment.");
@@ -675,6 +692,34 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
       continue;
     }
 
+    if (token === AGENT_FLAG) {
+      if (commandToken !== "init") throw new CliUsageError(`${AGENT_FLAG} is valid only with the init command.`);
+      const raw = rest[index + 1] ?? "";
+      if (raw === "all") {
+        initAgents.push(...AGENT_INTEGRATION_TARGETS);
+      } else if (isAgentIntegrationTargetV1(raw)) {
+        initAgents.push(raw);
+      } else {
+        throw new CliUsageError(`${AGENT_FLAG} requires one of: ${AGENT_INTEGRATION_TARGETS.join(", ")}, all.`);
+      }
+      index += 1;
+      continue;
+    }
+
+    if (token === HOOKS_FLAG) {
+      if (commandToken !== "init") throw new CliUsageError(`${HOOKS_FLAG} is valid only with the init command.`);
+      if (initHooks) throw new CliUsageError(`${HOOKS_FLAG} may be supplied only once.`);
+      initHooks = true;
+      continue;
+    }
+
+    if (token === CI_FLAG) {
+      if (commandToken !== "init") throw new CliUsageError(`${CI_FLAG} is valid only with the init command.`);
+      if (initCi) throw new CliUsageError(`${CI_FLAG} may be supplied only once.`);
+      initCi = true;
+      continue;
+    }
+
     throw new CliUsageError(`Unknown argument for ${commandToken}: ${token}`);
   }
 
@@ -723,13 +768,16 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
     ...(commit === undefined ? {} : { commit }),
     ...(base === undefined ? {} : { base }),
     ...(head === undefined ? {} : { head }),
+    ...(initAgents.length > 0 ? { initAgents: [...new Set(initAgents)] } : {}),
+    ...(initHooks ? { initHooks: true as const } : {}),
+    ...(initCi ? { initCi: true as const } : {}),
   };
 }
 
 export function usageText(): string {
   return [
     "Usage:",
-    "  ascout init",
+    `  ascout init [${AGENT_FLAG} <target|all>] [${HOOKS_FLAG}] [${CI_FLAG}]`,
     `  ascout doctor [${FORMAT_FLAG} json|terminal]`,
     `  ascout check [${ALLOW_CHANGED_COMMAND_SURFACE}] [${CLEAN_ENV_FLAG} | ${SANDBOX_FLAG}] [${PASS_ENV_FLAG} NAME]... [${FORMAT_FLAG} json|agent]`,
     `  ascout review [${STAGED_FLAG} | ${COMMIT_FLAG} <ref> | ${BASE_FLAG} <ref> [${HEAD_FLAG} <ref>] | ${LOCAL_MODEL_FLAG} | ${REMOTE_MODEL_FLAG} [${DRY_RUN_FLAG}] | ${EXPORT_TASK_FLAG} <path> | ${INGEST_FLAG} <findings.json>] [${FORMAT_FLAG} json|terminal]`,
@@ -811,7 +859,11 @@ function readCheckedGitignore(path: string): string {
   }
 }
 
-async function runInit(): Promise<number> {
+async function runInit(options?: {
+  readonly agents?: readonly AgentIntegrationTargetV1[];
+  readonly hooks?: boolean;
+  readonly ci?: boolean;
+}): Promise<number> {
   try {
     const root = process.cwd();
     // Inside a .git directory Git reports an empty prefix, so the check below would let init write
@@ -863,6 +915,20 @@ async function runInit(): Promise<number> {
     }
 
     console.error(`ascout init: ${configCreated ? "created" : "kept the existing"} ascout.config.json; ${ignoreAdded ? "added .ascout/ to" : ".ascout/ was already in"} .gitignore.`);
+    if (options?.agents !== undefined && options.agents.length > 0) {
+      const agentResults = scaffoldAgentConfigsV1(root, options.agents);
+      console.error(`ascout init: agents ${agentResults.map((r) => `${r.target}:${r.status}(${r.path})`).join(", ")}.`);
+    }
+    if (options?.hooks === true) {
+      const hooksResult = scaffoldGitHooksV1(root);
+      console.error(
+        `ascout init: hooks ${hooksResult.files.map((r) => `${r.path}:${r.status}`).join(", ")}; enable with \`${hooksResult.activation_command}\`.`,
+      );
+    }
+    if (options?.ci === true) {
+      const ciResult = scaffoldCiWorkflowV1(root);
+      console.error(`ascout init: ci ${ciResult.path}:${ciResult.status}.`);
+    }
     return 0;
   } catch (error) {
     reportOperationalError(`ascout init failed: ${describeOperationalError(error)}`);
@@ -1133,7 +1199,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   try {
     const invocation = parseCliArgs(argv);
     if (invocation.command === "init") {
-      return await runInit();
+      return await runInit({
+        ...(invocation.initAgents === undefined ? {} : { agents: invocation.initAgents }),
+        ...(invocation.initHooks ? { hooks: true } : {}),
+        ...(invocation.initCi ? { ci: true } : {}),
+      });
     }
     if (invocation.command === "check") {
       refuseUnsupportedRepository(process.cwd());

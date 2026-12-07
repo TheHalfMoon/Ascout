@@ -252,7 +252,7 @@ describe("UA-P03-T15 exact-head phase qualification sentinel", () => {
     expect(usageText()).toBe(
       [
         "Usage:",
-        "  ascout init",
+        "  ascout init [--agent <target|all>] [--hooks] [--ci]",
         "  ascout doctor [--format json|terminal]",
         "  ascout check [--allow-changed-command-surface] [--clean-env | --sandbox] [--pass-env NAME]... [--format json|agent]",
         "  ascout review [--staged | --commit <ref> | --base <ref> [--head <ref>] | --local-model | --remote-model [--dry-run] | --export-task <path> | --ingest <findings.json>] [--format json|terminal]",
