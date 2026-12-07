@@ -345,7 +345,7 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
             taskEnvironment: allowlistedTaskEnvironmentV1(process.env, []),
             prepareTaskSandbox: async (canonicalRoot) => prepareTaskSandboxV1(canonicalRoot),
           });
-          return outcome.receipt.tasks.some((t) => t.task_id === "typecheck" && t.status === "pass")
+          return outcome.receipt.tasks.some((t) => t.task_id === "typecheck" && t.status === "PASS")
             ? "pass"
             : "incomplete";
         } catch (err) {
