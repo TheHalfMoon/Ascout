@@ -3,14 +3,15 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { configuredGitleaksPathV1 } from "../assurance/security/security-gitleaks.js";
 import { sanitizeAssuranceErrorV1, sanitizeAssuranceTextV1 } from "../assurance/verify/claim-verifier.js";
 import { composeSourceState, runCheck } from "../check.js";
-import { computeSecurityV1 } from "../command-functions.js";
+import { computeReviewV1, computeSecurityV1 } from "../command-functions.js";
 import { canonicalRepositoryRoot } from "../discovery.js";
-import { getCasObjectV1 } from "../evidence/cas-store.js";
+import { getCasObjectV1, isValidSha256HexV1 } from "../evidence/cas-store.js";
 import {
   isValidEvidenceIdV1,
   listEvidenceManifestsV1,
   lookupEvidenceManifestV1,
   verifyEvidenceV1,
+  type EvidenceManifestV1,
 } from "../evidence/manifest.js";
 import { refuseUnsupportedRepository } from "../git.js";
 import { acquireRunLock, RunLockError } from "../lock.js";
@@ -31,10 +32,73 @@ import {
   STUDIO_JS,
 } from "./studio-ui.js";
 
-export type ServeExecActionV1 = "security" | "release" | "check";
+export type ServeExecActionV1 = "security" | "review" | "release" | "check";
 export const MAX_SERVE_JSON_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const MAX_SERVE_EVIDENCE_MANIFESTS = 500;
 export const DEFAULT_SERVE_EXEC_TIMEOUT_MS = 120_000;
+
+type StudioFindingBucketV1 = "critical" | "high" | "medium" | "low";
+
+interface StudioFindingV1 {
+  readonly source_kind: "security" | "review";
+  readonly evidence_id: string;
+  readonly rule_id: string;
+  readonly severity: string;
+  readonly bucket: StudioFindingBucketV1;
+  readonly path: string;
+  readonly line: number | null;
+  readonly message: string;
+}
+
+const SEVERITY_BUCKET_MAP: Readonly<Record<string, StudioFindingBucketV1>> = {
+  critical: "critical",
+  high: "high",
+  error: "high",
+  medium: "medium",
+  warning: "medium",
+  warn: "medium",
+  low: "low",
+};
+
+export function extractStudioFindingsV1(
+  repoRoot: string,
+  manifest: EvidenceManifestV1 & { readonly kind: "security" | "review" },
+  out: StudioFindingV1[],
+): void {
+  const cas = getCasObjectV1(repoRoot, manifest.payload_sha256);
+  if (!cas.ok) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cas.bytes.toString("utf8"));
+  } catch {
+    return;
+  }
+  if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { findings?: unknown }).findings)) {
+    return;
+  }
+  for (const rawItem of (parsed as { findings: unknown[] }).findings) {
+    if (typeof rawItem !== "object" || rawItem === null) continue;
+    const item = rawItem as Record<string, unknown>;
+    const sevRaw = typeof item.severity === "string" ? item.severity.trim().toLowerCase() : "low";
+    const bucket = SEVERITY_BUCKET_MAP[sevRaw] ?? "low";
+    const rawLine =
+      typeof item.start_line === "number"
+        ? item.start_line
+        : typeof item.line === "number"
+          ? item.line
+          : null;
+    out.push({
+      source_kind: manifest.kind,
+      evidence_id: manifest.evidence_id,
+      rule_id: typeof item.rule_id === "string" ? sanitizeAssuranceTextV1(item.rule_id, repoRoot) : "UNKNOWN",
+      severity: sanitizeAssuranceTextV1(sevRaw, repoRoot),
+      bucket,
+      path: typeof item.path === "string" ? sanitizeAssuranceTextV1(item.path, repoRoot) : "",
+      line: rawLine,
+      message: typeof item.message === "string" ? sanitizeAssuranceTextV1(item.message, repoRoot) : "",
+    });
+  }
+}
 
 export interface ServeServerOptionsV1 {
   readonly root: string;
@@ -330,6 +394,43 @@ export async function startServeHttpServerV1(
       return;
     }
 
+    if (pathname === "/api/findings" && method === "GET") {
+      const listed = listEvidenceManifestsV1(canonicalRoot);
+      const latestSec = listed.manifests.find((m) => m.kind === "security") ?? null;
+      const latestRev = listed.manifests.find((m) => m.kind === "review") ?? null;
+      const findings: StudioFindingV1[] = [];
+      const skippedTamperedIds: string[] = [];
+      for (const candidate of [latestSec, latestRev]) {
+        if (candidate === null) continue;
+        if (verifyEvidenceV1(canonicalRoot, candidate.evidence_id).status !== "CONTENT_INTEGRITY_VERIFIED") {
+          skippedTamperedIds.push(candidate.evidence_id);
+          continue;
+        }
+        extractStudioFindingsV1(
+          canonicalRoot,
+          candidate as EvidenceManifestV1 & { readonly kind: "security" | "review" },
+          findings,
+        );
+      }
+      const counts = {
+        total: findings.length,
+        security: findings.filter((f) => f.source_kind === "security").length,
+        review: findings.filter((f) => f.source_kind === "review").length,
+        critical: findings.filter((f) => f.bucket === "critical").length,
+        high: findings.filter((f) => f.bucket === "high").length,
+        medium: findings.filter((f) => f.bucket === "medium").length,
+        low: findings.filter((f) => f.bucket === "low").length,
+      };
+      replyJson(res, 200, {
+        findings,
+        counts,
+        security_evidence_id: latestSec === null ? null : latestSec.evidence_id,
+        review_evidence_id: latestRev === null ? null : latestRev.evidence_id,
+        skipped_tampered_ids: skippedTamperedIds,
+      });
+      return;
+    }
+
     if (pathname === "/api/evidence" && method === "GET") {
       const listed = listEvidenceManifestsV1(canonicalRoot);
       const integrity = verifyEvidenceV1(canonicalRoot, "all");
@@ -340,6 +441,80 @@ export async function startServeHttpServerV1(
         corrupt_files: listed.corrupt_files.map((f) => sanitizeAssuranceTextV1(f, canonicalRoot)),
         integrity,
       });
+      return;
+    }
+
+    const artifactRoute = /^\/api\/evidence\/([^/]+)\/artifact\/([^/]+)$/u.exec(pathname);
+    if (artifactRoute !== null && method === "GET") {
+      const id = decodeEvidenceRouteIdV1(artifactRoute[1]!);
+      const digest = decodeEvidenceRouteIdV1(artifactRoute[2]!);
+      if (id === null || (id !== "latest" && (!isValidEvidenceIdV1(id) || id.includes("..")))) {
+        replyError(res, 400, "INVALID_EVIDENCE_ID", "Malformed or invalid evidence identifier.");
+        return;
+      }
+      if (digest === null || !isValidSha256HexV1(digest)) {
+        replyError(
+          res,
+          400,
+          "INVALID_ARTIFACT_DIGEST",
+          "Artifact digest must be a 64-character lowercase SHA-256 hex string.",
+        );
+        return;
+      }
+      const lookup = lookupEvidenceManifestV1(canonicalRoot, id);
+      if (lookup.state === "missing") {
+        replyError(res, 404, "EVIDENCE_NOT_FOUND", `Evidence not found: ${sanitizeAssuranceTextV1(id, canonicalRoot)}`);
+        return;
+      }
+      if (lookup.state === "corrupt") {
+        replyError(res, 422, "EVIDENCE_CORRUPT", sanitizeAssuranceTextV1(lookup.reason, canonicalRoot));
+        return;
+      }
+      const artifact = lookup.manifest.artifacts.find((a) => a.sha256 === digest);
+      if (artifact === undefined) {
+        replyError(
+          res,
+          404,
+          "ARTIFACT_NOT_FOUND",
+          `Artifact ${digest} is not declared in evidence ${lookup.manifest.evidence_id}.`,
+        );
+        return;
+      }
+      const casObj = getCasObjectV1(canonicalRoot, digest);
+      if (!casObj.ok) {
+        replyError(
+          res,
+          422,
+          "EVIDENCE_TAMPERED",
+          `Artifact CAS object ${digest} failed integrity verification (${casObj.reason}).`,
+        );
+        return;
+      }
+      const integrity = verifyEvidenceV1(canonicalRoot, id);
+      if (integrity.status !== "CONTENT_INTEGRITY_VERIFIED") {
+        replyError(
+          res,
+          422,
+          "EVIDENCE_TAMPERED",
+          `Evidence ${lookup.manifest.evidence_id} failed integrity verification (${integrity.status}).`,
+        );
+        return;
+      }
+      if (casObj.bytes.byteLength > maxResponseBytes) {
+        replyError(res, 413, "RESPONSE_TOO_LARGE", `Artifact exceeds ${maxResponseBytes} byte limit.`);
+        return;
+      }
+      const baseMedia = artifact.media_type.split(";")[0]!.trim().toLowerCase();
+      if (baseMedia === "image/png") {
+        res.setHeader("Content-Type", "image/png");
+      } else if (baseMedia === "application/json" || baseMedia === "text/plain") {
+        res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      } else {
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Disposition", `attachment; filename="${digest}.bin"`);
+      }
+      res.statusCode = 200;
+      res.end(casObj.bytes);
       return;
     }
 
@@ -403,12 +578,12 @@ export async function startServeHttpServerV1(
       }
       const body = await readBoundedJsonBodyV1(req);
       const action = body.action;
-      if (action !== "security" && action !== "release" && action !== "check") {
+      if (action !== "security" && action !== "review" && action !== "release" && action !== "check") {
         replyError(
           res,
           400,
           "UNSUPPORTED_EXEC_ACTION",
-          "Unsupported action; allowed actions are security, release, check.",
+          "Unsupported action; allowed actions are security, review, release, check.",
         );
         return;
       }
@@ -431,26 +606,29 @@ export async function startServeHttpServerV1(
         if (execAc.signal.aborted) {
           throw new Error("Verification run aborted.");
         }
-        if (action === "security") {
+        if (action === "security" || action === "review") {
           const lock = await acquireRunLock(canonicalRoot);
           try {
-            const sec = await computeSecurityV1(canonicalRoot, gitleaksPath, execAc.signal);
+            const out =
+              action === "security"
+                ? await computeSecurityV1(canonicalRoot, gitleaksPath, execAc.signal)
+                : await computeReviewV1(canonicalRoot, { signal: execAc.signal });
             execReply =
-              sec.kind === "error"
+              out.kind === "error"
                 ? {
                     status: 500,
                     payload: {
                       error: true,
                       code: "EXEC_FAILED",
-                      message: sanitizeAssuranceTextV1(sec.message, canonicalRoot),
+                      message: sanitizeAssuranceTextV1(out.message, canonicalRoot),
                     },
                   }
                 : {
                     status: 200,
                     payload: {
-                      action: "security",
-                      exit_code: sec.exit_code,
-                      report: sanitizeJsonValuesV1(sec.report, canonicalRoot),
+                      action,
+                      exit_code: out.exit_code,
+                      report: sanitizeJsonValuesV1(out.report, canonicalRoot),
                     },
                   };
           } finally {
