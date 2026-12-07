@@ -21,6 +21,7 @@ export const SUPPORTED_REVIEW_EXTENSIONS = new Set<string>([
   ".mjs",
   ".cjs",
   ".py",
+  ".rs",
   ".json",
   ".sh",
 ]);
@@ -353,6 +354,94 @@ export function stripPythonCommentsAndStringsV2(source: string): string {
   return out.join("");
 }
 
+function isRustIdentChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_]/u.test(ch);
+}
+
+/**
+ * Strips Rust line/nested-block comments, normal strings, raw strings (`r#"..."#`), and char
+ * literals in linear time while preserving line numbers and keeping lifetime tokens (`'a`) intact.
+ */
+export function stripRustCommentsAndStringsV2(source: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          if (source[i] === "\n") out.push("\n");
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === "r" && !isRustIdentChar(source[i - 1])) {
+      let j = i + 1;
+      while (j < n && source[j] === "#") j += 1;
+      if (source[j] === '"') {
+        const endDelim = `"${"#".repeat(j - (i + 1))}`;
+        out.push(" ");
+        i = j + 1;
+        while (i < n && !source.startsWith(endDelim, i)) {
+          if (source[i] === "\n") out.push("\n");
+          i += 1;
+        }
+        if (i < n) i += endDelim.length;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      out.push(" ");
+      i += 1;
+      while (i < n) {
+        const cur = source[i]!;
+        if (cur === "\\") {
+          if (source[i + 1] === "\n") out.push("\n");
+          i += 2;
+          continue;
+        }
+        if (cur === "\n") out.push("\n");
+        i += 1;
+        if (cur === '"') break;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      if (next === "\\") {
+        const closeAt = source.indexOf("'", i + 2);
+        if (closeAt !== -1 && closeAt - i <= 12 && !source.slice(i, closeAt).includes("\n")) {
+          out.push(" ");
+          i = closeAt + 1;
+          continue;
+        }
+      } else if (next !== undefined && next !== "\n" && next !== "'" && source[i + 2] === "'") {
+        out.push(" ");
+        i += 3;
+        continue;
+      }
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join("");
+}
+
 function stripShellLineCommentsAndQuotes(line: string): string {
   const out: string[] = [];
   let i = 0;
@@ -630,6 +719,61 @@ function reviewJsTsFile(
         remediation: "Remove the debugger statement before shipping.",
       });
     }
+
+    if (!testFile) {
+      // REV009: Unverified JWT decode or algorithm 'none'.
+      if (
+        (/\bjwt\.decode\s*\(/u.test(codeLine) && !/\bjwt\.verify\s*\(/u.test(stripped)) ||
+        (/\balgorithms\s*:\s*\[/u.test(codeLine) && /\balgorithms\s*:\s*\[\s*["']none["']\s*\]/iu.test(rawLine))
+      ) {
+        addFinding(out, rawLines, {
+          rule_id: "REV009",
+          severity: "high",
+          validation_status: "VERIFIED",
+          path: file.path,
+          line: lineNo,
+          message: "JWT signature verification bypassed (jwt.decode without jwt.verify or algorithms: ['none']).",
+          remediation: "Verify JWT signatures with jwt.verify() and an explicit asymmetric/HMAC algorithm allowlist.",
+        });
+      }
+
+      // REV010: Request-controlled path traversal or SSRF sink introduced on changed line.
+      if (
+        /\b(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|sendFile|rmSync)\s*\([^)\n]*\breq\.(?:query|params|body)\b/u.test(
+          codeLine,
+        ) ||
+        /\b(?:fetch|axios(?:\.(?:get|post|request))?)\s*\(\s*req\.(?:query|params|body)\b/u.test(codeLine)
+      ) {
+        addFinding(out, rawLines, {
+          rule_id: "REV010",
+          severity: "high",
+          validation_status: "VERIFIED",
+          path: file.path,
+          line: lineNo,
+          message: "Request-controlled path or URL reaches filesystem/network sink without containment validation.",
+          remediation: "Canonicalize and verify root containment for file paths, and enforce scheme/host allowlists for URLs.",
+        });
+      }
+
+      // REV011: Check-then-use filesystem race (`existsSync(x)` followed on next line by direct file operation on `x`).
+      const existsMatch = /\bexistsSync\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/u.exec(codeLine);
+      if (existsMatch !== null) {
+        const nextUse = /\b(?:readFileSync|writeFileSync|unlinkSync|appendFileSync|mkdirSync|rmSync)\s*\(\s*([A-Za-z_$][\w$.]*)/u.exec(
+          nextCodeLine,
+        );
+        if (nextUse !== null && nextUse[1] === existsMatch[1]) {
+          addFinding(out, rawLines, {
+            rule_id: "REV011",
+            severity: "medium",
+            validation_status: "LIKELY",
+            path: file.path,
+            line: lineNo,
+            message: `Check-then-use TOCTOU race between existsSync(${existsMatch[1]}) and following filesystem call.`,
+            remediation: "Open or operate directly on the descriptor and handle ENOENT rather than calling existsSync() first.",
+          });
+        }
+      }
+    }
   }
 
   // REV005: Duplicate identical switch case labels on changed lines (scope-stack + quote-aware label parsing).
@@ -727,6 +871,7 @@ function reviewPythonFile(
 
   for (const lineNo of changed) {
     const code = codeLines[lineNo - 1]!.trim();
+    const raw = rawLines[lineNo - 1]!;
     if (code.length === 0) continue;
 
     if (!testFile && /(?<![.\w])(?:eval|exec)\s*\(/u.test(code)) {
@@ -762,6 +907,103 @@ function reviewPythonFile(
         line: lineNo,
         message: "Bare 'except: pass' silently swallows all exceptions including KeyboardInterrupt/SystemExit.",
         remediation: "Catch a specific exception class and handle or document it explicitly.",
+      });
+    }
+
+    if (!testFile) {
+      if (
+        (/\balgorithms\s*=/u.test(code) && /\balgorithms\s*=\s*\[\s*["']none["']\s*\]/iu.test(raw)) ||
+        (/\bverify_signature\b/u.test(raw) && !raw.trim().startsWith("#") && /["']?verify_signature["']?\s*[:=]\s*False\b/u.test(raw))
+      ) {
+        addFinding(out, rawLines, {
+          rule_id: "REV009",
+          severity: "high",
+          validation_status: "VERIFIED",
+          path: file.path,
+          line: lineNo,
+          message: "JWT signature verification disabled or set to algorithm 'none'.",
+          remediation: "Enable verify_signature and restrict JWT decoding to trusted algorithms.",
+        });
+      }
+
+      if (
+        /\b(?:open|send_file|shutil\.rmtree)\s*\([^)\n]*\brequest\.(?:args|form|json|values)\b/u.test(code) ||
+        /\b(?:requests\.(?:get|post|request)|urllib\.request\.urlopen)\s*\(\s*request\.(?:args|form|json|values)\b/u.test(
+          code,
+        )
+      ) {
+        addFinding(out, rawLines, {
+          rule_id: "REV010",
+          severity: "high",
+          validation_status: "VERIFIED",
+          path: file.path,
+          line: lineNo,
+          message: "Request-controlled path or URL reaches filesystem/network sink without validation.",
+          remediation: "Canonicalize file paths under a safe root directory and allowlist outbound hosts/schemes.",
+        });
+      }
+    }
+  }
+}
+
+function reviewRustFile(
+  file: DeterministicReviewFileInputV2,
+  content: string,
+  out: DeterministicReviewFindingV2[],
+): void {
+  const rawLines = content.split("\n");
+  const codeLines = stripRustCommentsAndStringsV2(content).split("\n");
+  const changed = buildChangedLineSet(
+    file.changed_new_line_ranges,
+    rawLines.length,
+    file.change_kind === "added" || file.change_kind === "untracked",
+  );
+  if (isTestFilePath(file.path)) return;
+
+  for (const lineNo of changed) {
+    const code = codeLines[lineNo - 1]!;
+    const raw = rawLines[lineNo - 1]!;
+    const windowCode = [code, codeLines[lineNo] ?? "", codeLines[lineNo + 1] ?? ""].join(" ");
+    const windowRaw = [raw, rawLines[lineNo] ?? "", rawLines[lineNo + 1] ?? ""].join(" ");
+
+    if (
+      /\bCommand::new\s*\(/u.test(code) &&
+      /\bCommand::new\s*\(\s*"(?:sh|bash|cmd|powershell)"\s*\)/u.test(raw) &&
+      /"(?:-c|\/[Cc])"/u.test(windowRaw) &&
+      /\bformat!\s*\(/u.test(windowCode)
+    ) {
+      addFinding(out, rawLines, {
+        rule_id: "REV003",
+        severity: "high",
+        validation_status: "VERIFIED",
+        path: file.path,
+        line: lineNo,
+        message: "Dynamic formatted command passed to shell-invoking Command::new().",
+        remediation: "Invoke the target executable directly with Command::new(program).arg(...) instead of a shell wrapper.",
+      });
+    }
+
+    if (/\.danger_accept_invalid_certs\s*\(\s*true\s*\)/u.test(code)) {
+      addFinding(out, rawLines, {
+        rule_id: "REV009",
+        severity: "high",
+        validation_status: "VERIFIED",
+        path: file.path,
+        line: lineNo,
+        message: "TLS certificate verification explicitly disabled via danger_accept_invalid_certs(true).",
+        remediation: "Remove danger_accept_invalid_certs(true) and configure trusted root certificates.",
+      });
+    }
+
+    if (/\b(?:std::mem::)?transmute(?:::<|\s*\()/u.test(code)) {
+      addFinding(out, rawLines, {
+        rule_id: "REV012",
+        severity: "medium",
+        validation_status: "LIKELY",
+        path: file.path,
+        line: lineNo,
+        message: "Unsafe type transmutation via mem::transmute introduced in changed Rust code.",
+        remediation: "Prefer safe From/TryFrom conversions or well-typed primitives instead of mem::transmute.",
       });
     }
   }
@@ -882,6 +1124,8 @@ export function runDeterministicReviewV2(input: DeterministicReviewInputV2): Det
     }
     if (ext === ".py") {
       reviewPythonFile(file, file.content, findings);
+    } else if (ext === ".rs") {
+      reviewRustFile(file, file.content, findings);
     } else {
       reviewShellFile(file, file.content, findings);
     }

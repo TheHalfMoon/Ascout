@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { basename } from "node:path";
 
 import type { ScannedSecurityFileV1 } from "./audit-recon.js";
+import { stripRustCommentsAndStringsV2 } from "../review/deterministic-review.js";
 
 export type SecuritySeverityV1 = "critical" | "high" | "medium" | "low";
 export type SecurityConfidenceV1 = "high" | "medium";
@@ -44,6 +45,12 @@ export const SECURITY_RULES_CATALOG_V1: readonly SecurityRuleDefinitionV1[] = [
   { rule_id: "SEC012", name: "Insecure Dockerfile configuration", cwe: "CWE-250", severity: "medium", summary: "Piped remote shell install, remote ADD, or container running without non-root USER." },
   { rule_id: "SEC013", name: "Insecure MCP server configuration", cwe: "CWE-78", severity: "high", summary: "MCP config invokes a shell wrapper or uses cleartext non-loopback HTTP." },
   { rule_id: "SEC014", name: "Supply-chain / lockfile security issue", cwe: "CWE-1395", severity: "high", summary: "Insecure dependency URL, unpinned wildcard version, missing lockfile integrity hash, or known offline advisory match." },
+  { rule_id: "SEC015", name: "Path traversal sink", cwe: "CWE-22", severity: "high", summary: "Request-controlled path flows directly into a filesystem read, write, or send API." },
+  { rule_id: "SEC016", name: "Server-side request forgery sink", cwe: "CWE-918", severity: "high", summary: "Request-controlled URL flows directly into an outbound HTTP client." },
+  { rule_id: "SEC017", name: "Authentication or authorization bypass", cwe: "CWE-347", severity: "critical", summary: "JWT decoded without signature verification, none algorithm enabled, or wildcard CORS with credentials." },
+  { rule_id: "SEC018", name: "Insecure cookie or framework default", cwe: "CWE-614", severity: "medium", summary: "Insecure SameSite=None cookie without Secure flag, or production web app debug mode enabled." },
+  { rule_id: "SEC019", name: "Weak password hashing / credential storage", cwe: "CWE-916", severity: "high", summary: "Fast unsalted digest (MD5/SHA-1/SHA-256) applied directly to password or passphrase input." },
+  { rule_id: "SEC020", name: "Resource exhaustion or destructive filesystem sink", cwe: "CWE-400", severity: "high", summary: "Request-controlled RegExp construction (ReDoS) or request-controlled recursive deletion." },
 ];
 
 const SEVERITY_RANK: Readonly<Record<SecuritySeverityV1, number>> = {
@@ -446,6 +453,106 @@ function scanJsTsFile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1[]
         remediation: "Use SHA-256/SHA-512 for digests and createCipheriv with authenticated encryption (AES-256-GCM).",
       });
     }
+
+    if (/\b(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|sendFile)\s*\([^)\n]*\breq\.(?:query|params|body)\b/u.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC015",
+        cwe: "CWE-22",
+        severity: "high",
+        confidence: "high",
+        category: "path_traversal",
+        path: file.path,
+        line: lineNo,
+        message: "Request-controlled path reaches filesystem read/write/send sink.",
+        excerpt: raw,
+        remediation: "Resolve against a fixed root directory and verify physical containment before file I/O.",
+      });
+    }
+
+    if (/\b(?:fetch|axios(?:\.(?:get|post|request))?)\s*\(\s*req\.(?:query|params|body)\b/u.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC016",
+        cwe: "CWE-918",
+        severity: "high",
+        confidence: "high",
+        category: "ssrf",
+        path: file.path,
+        line: lineNo,
+        message: "Request-controlled URL reaches outbound HTTP client (SSRF sink).",
+        excerpt: raw,
+        remediation: "Validate URL scheme/origin against an explicit allowlist and block private/link-local IPs.",
+      });
+    }
+
+    if (
+      (/\bjwt\.decode\s*\(/u.test(code) && !/\bjwt\.verify\s*\(/u.test(stripped)) ||
+      (/\balgorithms\s*:\s*\[/u.test(code) && /\balgorithms\s*:\s*\[\s*["']none["']\s*\]/iu.test(raw)) ||
+      (/\borigin\s*:/u.test(code) && /\borigin\s*:\s*["']\*["']/u.test(raw) && /\bcredentials\s*:\s*true\b/u.test(code))
+    ) {
+      pushFinding(out, {
+        rule_id: "SEC017",
+        cwe: "CWE-347",
+        severity: "critical",
+        confidence: "high",
+        category: "auth_authz",
+        path: file.path,
+        line: lineNo,
+        message: "JWT signature verification bypassed or wildcard CORS combined with credentials: true.",
+        excerpt: raw,
+        remediation: "Verify JWT tokens with jwt.verify() + explicit algorithms and specify exact trusted origins.",
+      });
+    }
+
+    if (/\bsameSite\s*:/u.test(code) && /\bsameSite\s*:\s*["']none["']/iu.test(raw) && /\bsecure\s*:\s*false\b/iu.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC018",
+        cwe: "CWE-614",
+        severity: "medium",
+        confidence: "high",
+        category: "insecure_defaults",
+        path: file.path,
+        line: lineNo,
+        message: "Cookie sets sameSite: 'none' while explicitly disabling the secure attribute.",
+        excerpt: raw,
+        remediation: "Set secure: true and httpOnly: true on cookies, especially with SameSite=None.",
+      });
+    }
+
+    if (
+      /\bcreateHash\s*\(/u.test(code) &&
+      /\bcreateHash\s*\(\s*["'](?:md5|sha1|sha256)["']\s*\)\.update\s*\(\s*(?:password|passwd|passphrase)\b/iu.test(raw)
+    ) {
+      pushFinding(out, {
+        rule_id: "SEC019",
+        cwe: "CWE-916",
+        severity: "high",
+        confidence: "high",
+        category: "credential_storage",
+        path: file.path,
+        line: lineNo,
+        message: "Fast unkeyed digest used directly on password or passphrase input.",
+        excerpt: raw,
+        remediation: "Use Argon2id, bcrypt, or scrypt with a unique random per-password salt.",
+      });
+    }
+
+    if (
+      /\bnew\s+RegExp\s*\(\s*req\.(?:query|params|body)\b/u.test(code) ||
+      (/\brmSync\s*\(\s*req\.(?:query|params|body)\b/u.test(code) && /\brecursive\s*:\s*true\b/u.test(code))
+    ) {
+      pushFinding(out, {
+        rule_id: "SEC020",
+        cwe: "CWE-400",
+        severity: "high",
+        confidence: "high",
+        category: "resource_exhaustion",
+        path: file.path,
+        line: lineNo,
+        message: "Request-controlled RegExp (ReDoS) or recursive filesystem deletion sink.",
+        excerpt: raw,
+        remediation: "Use literal patterns/fixed timeouts and strictly contained path validation before deletion.",
+      });
+    }
   }
 }
 
@@ -518,7 +625,7 @@ function scanPythonFile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1
       });
     }
 
-    if (/\bhashlib\.md5\s*\(/u.test(code)) {
+    if (/\bhashlib\.md5\s*\(/u.test(code) && !/\busedforsecurity\s*=\s*False\b/u.test(code)) {
       pushFinding(out, {
         rule_id: "SEC007",
         cwe: "CWE-327",
@@ -529,7 +636,182 @@ function scanPythonFile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1
         line: lineNo,
         message: "Weak cryptographic hash hashlib.md5() detected.",
         excerpt: raw,
-        remediation: "Use hashlib.sha256() or stronger.",
+        remediation: "Use hashlib.sha256() or stronger (or pass usedforsecurity=False for non-security checksums).",
+      });
+    }
+
+    if (/\b(?:open|send_file)\s*\([^)\n]*\brequest\.(?:args|form|json|values)\b/u.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC015",
+        cwe: "CWE-22",
+        severity: "high",
+        confidence: "high",
+        category: "path_traversal",
+        path: file.path,
+        line: lineNo,
+        message: "Request-controlled path reaches Python filesystem open/send_file sink.",
+        excerpt: raw,
+        remediation: "Canonicalize paths against an allowed base directory before file access.",
+      });
+    }
+
+    if (/\b(?:requests\.(?:get|post|request)|urllib\.request\.urlopen)\s*\(\s*request\.(?:args|form|json|values)\b/u.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC016",
+        cwe: "CWE-918",
+        severity: "high",
+        confidence: "high",
+        category: "ssrf",
+        path: file.path,
+        line: lineNo,
+        message: "Request-controlled URL reaches Python outbound HTTP request (SSRF sink).",
+        excerpt: raw,
+        remediation: "Validate URL scheme/host against an explicit allowlist and deny private IP ranges.",
+      });
+    }
+
+    if (
+      (/\balgorithms\s*=/u.test(code) && /\balgorithms\s*=\s*\[\s*["']none["']\s*\]/iu.test(raw)) ||
+      (/\bverify_signature\b/u.test(raw) && !raw.trim().startsWith("#") && /["']?verify_signature["']?\s*[:=]\s*False\b/u.test(raw))
+    ) {
+      pushFinding(out, {
+        rule_id: "SEC017",
+        cwe: "CWE-347",
+        severity: "critical",
+        confidence: "high",
+        category: "auth_authz",
+        path: file.path,
+        line: lineNo,
+        message: "JWT signature verification disabled or set to algorithm 'none'.",
+        excerpt: raw,
+        remediation: "Require verify_signature=True and enforce strong signature algorithms.",
+      });
+    }
+
+    if (/\bapp\.run\s*\([^)\n]*\bdebug\s*=\s*True\b/u.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC018",
+        cwe: "CWE-614",
+        severity: "medium",
+        confidence: "high",
+        category: "insecure_defaults",
+        path: file.path,
+        line: lineNo,
+        message: "Web application debug server enabled (debug=True) exposes debugger/reloader defaults.",
+        excerpt: raw,
+        remediation: "Set debug=False and configure via production WSGI/ASGI server.",
+      });
+    }
+
+    if (/\bhashlib\.(?:md5|sha1|sha256)\s*\([^)\n]*\b(?:password|passwd|passphrase)\b/iu.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC019",
+        cwe: "CWE-916",
+        severity: "high",
+        confidence: "high",
+        category: "credential_storage",
+        path: file.path,
+        line: lineNo,
+        message: "Fast unkeyed digest applied directly to password or passphrase variable.",
+        excerpt: raw,
+        remediation: "Use argon2-cffi, bcrypt, or hashlib.scrypt with a random per-password salt.",
+      });
+    }
+
+    if (/\bshutil\.rmtree\s*\(\s*request\.(?:args|form|json|values)\b/u.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC020",
+        cwe: "CWE-400",
+        severity: "high",
+        confidence: "high",
+        category: "resource_exhaustion",
+        path: file.path,
+        line: lineNo,
+        message: "Request-controlled path passed directly to recursive deletion (shutil.rmtree).",
+        excerpt: raw,
+        remediation: "Validate target path containment against an allowlisted scratch directory before deleting.",
+      });
+    }
+  }
+}
+
+function scanRustFile(file: ScannedSecurityFileV1, out: SecurityAuditFindingV1[]): void {
+  if (isTestOrFixturePath(file.path)) return;
+  const rawLines = file.content.split("\n");
+  const codeLines = stripRustCommentsAndStringsV2(file.content).split("\n");
+  for (let idx = 0; idx < codeLines.length; idx += 1) {
+    const code = codeLines[idx]!;
+    const raw = rawLines[idx]!;
+    const lineNo = idx + 1;
+    const windowCode = [code, codeLines[idx + 1] ?? "", codeLines[idx + 2] ?? ""].join(" ");
+    const windowRaw = [raw, rawLines[idx + 1] ?? "", rawLines[idx + 2] ?? ""].join(" ");
+
+    if (
+      /\bCommand::new\s*\(/u.test(code) &&
+      /\bCommand::new\s*\(\s*"(?:sh|bash|cmd|powershell)"\s*\)/u.test(raw) &&
+      /"(?:-c|\/[Cc])"/u.test(windowRaw) &&
+      /\bformat!\s*\(/u.test(windowCode)
+    ) {
+      pushFinding(out, {
+        rule_id: "SEC002",
+        cwe: "CWE-78",
+        severity: "high",
+        confidence: "high",
+        category: "injection",
+        path: file.path,
+        line: lineNo,
+        message: "Dynamic formatted command passed into shell-invoking Command::new().",
+        excerpt: raw,
+        remediation: "Invoke the executable directly with Command::new(program).arg(...) instead of a shell wrapper.",
+      });
+    }
+
+    if (
+      /\.(?:query|query_as|execute)\s*\(/u.test(code) &&
+      /\bformat!\s*\(/u.test(code) &&
+      /\b(?:SELECT|INSERT|UPDATE|DELETE)\b/iu.test(raw)
+    ) {
+      pushFinding(out, {
+        rule_id: "SEC003",
+        cwe: "CWE-89",
+        severity: "high",
+        confidence: "high",
+        category: "injection",
+        path: file.path,
+        line: lineNo,
+        message: "SQL query built with format!() passed into query/execute sink.",
+        excerpt: raw,
+        remediation: "Use bound query parameters (.bind(...)) instead of string formatting.",
+      });
+    }
+
+    if (/\.danger_accept_invalid_certs\s*\(\s*true\s*\)/u.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC006",
+        cwe: "CWE-295",
+        severity: "high",
+        confidence: "high",
+        category: "crypto_tls",
+        path: file.path,
+        line: lineNo,
+        message: "TLS certificate verification explicitly disabled (danger_accept_invalid_certs(true)).",
+        excerpt: raw,
+        remediation: "Remove danger_accept_invalid_certs(true) and configure trusted root CAs.",
+      });
+    }
+
+    if (/\bmd5::compute\s*\(/u.test(code)) {
+      pushFinding(out, {
+        rule_id: "SEC007",
+        cwe: "CWE-327",
+        severity: "medium",
+        confidence: "high",
+        category: "crypto_tls",
+        path: file.path,
+        line: lineNo,
+        message: "Weak cryptographic hash md5::compute() detected in Rust code.",
+        excerpt: raw,
+        remediation: "Use sha2::Sha256 or stronger cryptographic primitives.",
       });
     }
   }
@@ -845,6 +1127,33 @@ function scanDependencyManifest(file: ScannedSecurityFileV1, out: SecurityAuditF
     return;
   }
 
+  if (base === "cargo.toml") {
+    const lines = file.content.split("\n");
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const trimmed = lines[idx]!.trim();
+      if (trimmed === "" || trimmed.startsWith("#")) continue;
+      if (/\bgit\s*=\s*["']http:\/\//iu.test(trimmed)) {
+        pushFinding(out, {
+          rule_id: "SEC014",
+          cwe: "CWE-829",
+          severity: "high",
+          confidence: "high",
+          category: "supply_chain",
+          path: file.path,
+          line: idx + 1,
+          message: "Cargo.toml dependency specifies an unencrypted HTTP git URL.",
+          excerpt: trimmed,
+          remediation: "Use crates.io version constraints or commit-pinned HTTPS git URLs.",
+        });
+      }
+    }
+    return;
+  }
+
+  if (base === "cargo.lock") {
+    return;
+  }
+
   // requirements*.txt
   const lines = file.content.split("\n");
   for (let idx = 0; idx < lines.length; idx += 1) {
@@ -884,6 +1193,7 @@ export function runSecurityRulesV1(files: readonly ScannedSecurityFileV1[]): rea
     scanSecretsInFile(file, findings);
     if (file.category === "js_ts") scanJsTsFile(file, findings);
     else if (file.category === "python") scanPythonFile(file, findings);
+    else if (file.category === "rust") scanRustFile(file, findings);
     else if (file.category === "github_workflow") scanGitHubWorkflow(file, findings);
     else if (file.category === "dockerfile") scanDockerfile(file, findings);
     else if (file.category === "mcp_config") scanMcpConfig(file, findings);
