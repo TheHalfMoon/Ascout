@@ -105,7 +105,7 @@ cwd = "/path/to/repo"
 
 ## 4. Recommended Agent Verification Loop
 
-1. **Before claiming completion:** Run `ascout check` (sandboxed test/build), `ascout review --record`, and `ascout security --record`.
+1. **Before claiming completion:** Run `ascout check --sandbox` followed by `ascout evidence record --from-run latest`, run `ascout review --base main` and `ascout security` (and `ascout browser --record` / `ascout runtime --record` when applicable).
 2. **Emit structured claims:** Have the agent declare explicit `ClaimPredicateKindV1` assertions (`files_changed`, `build_succeeded`, `tests_passed`, `security_clean`, `security_vulnerability_fixed`, `browser_verified`, `api_endpoint_verified`, `desktop_app_launched`, `installer_verified`, `artifact_matches_manifest`, `regression_resolved`, `feature_implemented`, `no_regressions`, `runtime_healthy`, `evidence_recorded`).
 3. **Bind and verify:** Execute `ascout verify --claims <file> --record --format json` followed by `ascout release --record --format json`.
 4. **Honest reporting:** If `verify` or `release` returns exit `4` (`INCOMPLETE`) or `1` (`REFUTED` / `BLOCKED`), never summarize the run as complete.

@@ -2,7 +2,7 @@
 
 To validate Ascout against production-scale codebases across TypeScript, JavaScript, Python, Rust, web apps, APIs, desktop applications, and MCP servers, Ascout was executed in **read-only isolated clones** of nine Halfmoon repositories.
 
-> **Confidentiality Guarantee:** Public repository metrics include observed rule counts and illustrative findings. Private repositories (**Private Repo A (Ecra)** and **Private Repo B (paperway)**) were evaluated strictly locally in disposable clones; only redacted aggregate metrics (file counts, exit codes, durations, rule counts) are disclosed below — **zero file paths, source excerpts, host paths, or secrets**.
+> **Confidentiality Guarantee:** Public repository metrics include observed rule counts and illustrative findings. Private repositories (**Private Repo A** and **Private Repo B**) were evaluated strictly locally in disposable clones; only redacted aggregate metrics (file counts, exit codes, durations, rule counts) are disclosed below — **no repository names, file paths, source excerpts, host paths, or secrets**.
 
 ---
 
@@ -17,10 +17,10 @@ To validate Ascout against production-scale codebases across TypeScript, JavaScr
 | **Ninerr** | Public | TS/JS, Build Scripts | `0` (10.2s) | `597` / `320` | `1` (`1`) | `SEC002`: 1 | `5` (`REV004`, `exit 1`) | `0` (0.7s) |
 | **Bostan** | Public | Rust, TS/JS, Docker | Timeout (`-1`) | `1,500` / `2,400` | `14` (`1`) | `SEC008`: 9, `SEC012`: 4, `SEC001`: 1 | `0` (`exit 4`) | `0` (0.5s) |
 | **MedScale** | Public | Rust, TS/JS, API | `0` (28.3s) | `1,500` / `1,869` | `1` (`1`) | `SEC008`: 1 | Timeout @ 120s (`-1`) | `0` (3.3s) |
-| **Private Repo A (Ecra)** | Private (Redacted) | TS/JS, MCP, CI | `0` (13.9s) | `303` / `156` | `11` (`1`) | `SEC010`: 11 | `0` (`exit 4`) | `0` (1.0s) |
-| **Private Repo B (paperway)** | Private (Redacted) | TS/JS, Web, CI | `0` (24.2s) | `1,500` / `641` | `5` (`1`) | `SEC004`: 5 | Timeout @ 120s (`-1`) | `0` (0.6s) |
+| **Private Repo A** | Private (Redacted) | TS/JS, MCP, CI | `0` (13.9s) | `303` / `156` | `11` (`1`) | `SEC010`: 11 | `0` (`exit 4`) | `0` (1.0s) |
+| **Private Repo B** | Private (Redacted) | TS/JS, Web, CI | `0` (24.2s) | `1,500` / `641` | `5` (`1`) | `SEC004`: 5 | Timeout @ 120s (`-1`) | `0` (0.6s) |
 
-All 9 repositories returned `release` verdict `INCOMPLETE` (`exit 4`) where completed cleanly (expected because isolated clones had not run `ascout check`, `review --record`, and `security --record`), and two very large monorepos (`Bostan`, `MedScale`) hit the 120s Windows subprocess timeout on `release` (matching `doctor` / `review --commit HEAD` latency on huge git trees).
+All 9 repositories returned `release` verdict `INCOMPLETE` (`exit 4`) where completed cleanly (expected because isolated clones had not recorded all required CAS evidence domains such as `ascout check` + `ascout evidence record --from-run latest`), and two very large monorepos (`Bostan`, `MedScale`) hit the 120s Windows subprocess timeout on `release` (matching `doctor` / `review --commit HEAD` latency on huge git trees).
 
 ---
 
@@ -47,6 +47,6 @@ All 9 repositories returned `release` verdict `INCOMPLETE` (`exit 4`) where comp
 
 ## 3. Honest Scope & Known Operational Limits
 
-1. **1,500-file security cap (`SECURITY_MAX_FILES = 1500`):** Large monorepos (`Orcel`, `Bostan`, `MedScale`, `paperway`) hit the deterministic 1,500-file cap and correctly exit `4` (`INCOMPLETE`) rather than falsely claiming complete coverage when clean (`exit 0` only when 0 findings and all supported files scanned).
-2. **Large single-commit diffs (`review --commit HEAD`):** Huge initial/squash commits on `Zain`, `Montral`, `MedScale`, and `paperway` exceeded the 120s Windows subprocess budget under the dogfooding harness; incremental branch diffs (`--base main`) complete cleanly within seconds.
+1. **1,500-file security cap (`SECURITY_MAX_FILES = 1500`):** Large monorepos (`Orcel`, `Bostan`, `MedScale`, and `Private Repo B`) hit the deterministic 1,500-file cap and correctly exit `4` (`INCOMPLETE`) rather than falsely claiming complete coverage when clean (`exit 0` only when 0 findings and all supported files scanned).
+2. **Large single-commit diffs (`review --commit HEAD`):** Huge initial/squash commits on `Zain`, `Montral`, `MedScale`, and `Private Repo B` exceeded the 120s Windows subprocess budget under the dogfooding harness; incremental branch diffs (`--base main`) complete cleanly within seconds.
 3. **Rule heuristics vs runtime proof:** Static rules (`SEC001–SEC020`) establish candidate attack surfaces and insecure sinks (plus pattern matches in inline unit-test modules inside Rust `.rs` files such as `tests.rs` / `state.rs`); exploitability still requires context review or runtime verification.

@@ -1233,12 +1233,25 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
       "base64",
     );
     await recordEvidenceV1(repo, {
+      kind: "security",
+      verdict: "FINDINGS",
+      exit_code: 1,
+      summary: "seeded studio security finding",
+      payload: {
+        findings: [
+          { rule_id: "SEC001", severity: "high", path: "src/app.ts", start_line: 1, message: "Dynamic eval" },
+        ],
+      },
+      created_at: "2026-01-01T00:00:01.000Z",
+    });
+    await recordEvidenceV1(repo, {
       kind: "check",
       verdict: "PASS",
       exit_code: 0,
       summary: "seeded studio check",
       payload: { seeded: true },
       artifacts: [{ role: "screenshot", media_type: "image/png", content: pngArtBytes }],
+      created_at: "2026-01-01T00:00:02.000Z",
     });
 
     const stderrLines: string[] = [];

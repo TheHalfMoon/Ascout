@@ -10,7 +10,7 @@ Ascout targets parity across Linux, macOS, and Windows without sacrificing conta
 | --- | --- | --- | --- | --- |
 | `readTreeDigestV1('.')` | `15,859 ms` | `7,821 ms` | `7,821 ms` (unchanged engine) | **2.03x faster** |
 | `ascout security --format json` | `38,165 ms` (exit `1`, `6` findings) | `15,470 ms` (exit `4`, `0` findings, `689` files, `151.5 MB` RSS) | `0` findings (`691+` files) | **2.47x faster** |
-| `ascout benchmark --format json` | `89,775 ms` (`14` cases) | `45,878 ms` (`14` cases, stored in `history-v0.3.2.json`) | **`25,495 ms`** (`61` cases / `16` holdouts, **`97.6 MB` RSS**) | **3.52x faster** at **4.36x case count** |
+| `ascout benchmark --format json` | `89,775 ms` (`14` cases) | `45,878 ms` (`14` cases, stored in `history-v0.3.2.json`) | **`30,236 ms`** (`61` cases / `16` holdouts, **`125.4 MB` peak RSS**) | **2.97x faster** at **4.36x case count** |
 
 ### Why Latency Dropped
 
@@ -25,12 +25,12 @@ Measured live via `node dist/cli.js benchmark --format json`:
 
 | Track | Cases Passed | Holdouts Passed | TP | FP | FN | TN | Precision | Recall | FPR | FNR | Duration (`win32`) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `review` | `19/19` | `4/4` | `16` | `0` | `0` | `3` | `1` | `1` | `0` | `0` | `7 ms` |
-| `security` | `21/21` | `4/4` | `18` | `0` | `0` | `3` | `1` | `1` | `0` | `0` | `8,247 ms` |
-| `evidence_integrity` | `7/7` | `2/2` | `6` | `0` | `0` | `1` | `1` | `1` | `0` | `0` | `214 ms` |
-| `claim_verify` | `8/8` | `3/3` | `3` | `0` | `0` | `5` | `1` | `1` | `0` | `0` | `5,970 ms` |
-| `release_readiness` | `6/6` | `3/3` | `5` | `0` | `0` | `1` | `1` | `1` | `0` | `0` | `2,536 ms` |
-| **Total** | **`61/61`** | **`16/16`** | **`48`** | **`0`** | **`0`** | **`13`** | **`1.000`** | **`1.000`** | **`0.000`** | **`0.000`** | **`25,495 ms`** |
+| `review` | `19/19` | `4/4` | `16` | `0` | `0` | `3` | `1` | `1` | `0` | `0` | `12 ms` |
+| `security` | `21/21` | `4/4` | `18` | `0` | `0` | `3` | `1` | `1` | `0` | `0` | `10,771 ms` |
+| `evidence_integrity` | `7/7` | `2/2` | `6` | `0` | `0` | `1` | `1` | `1` | `0` | `0` | `232 ms` |
+| `claim_verify` | `8/8` | `3/3` | `3` | `0` | `0` | `5` | `1` | `1` | `0` | `0` | `7,719 ms` |
+| `release_readiness` | `6/6` | `3/3` | `5` | `0` | `0` | `1` | `1` | `1` | `0` | `0` | `1,927 ms` |
+| **Total** | **`61/61`** | **`16/16`** | **`48`** | **`0`** | **`0`** | **`13`** | **`1.000`** | **`1.000`** | **`0.000`** | **`0.000`** | **`30,236 ms`** |
 
 ---
 

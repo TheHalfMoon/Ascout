@@ -183,7 +183,7 @@ export function assembleBenchmarkReportV1(
     "Zero external AI inference, cloud telemetry, or live Playwright browser launches executed in this offline suite.",
   ];
   const resourceUsage = {
-    peak_rss_mb: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1)),
+    peak_rss_mb: Number((process.resourceUsage().maxRSS / 1024).toFixed(1)),
     node_version: process.version,
     platform: process.platform,
   };

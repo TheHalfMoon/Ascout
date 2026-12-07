@@ -41,14 +41,15 @@ Run all commands from the root of a supported Git repository with a clean commit
 | Command | Purpose | Writes Evidence | Typical Exit Codes |
 | --- | --- | --- | --- |
 | `ascout doctor` | Inspect toolchain, runtimes, config, and repository health | No | `0`, `2` |
-| `ascout check` | Run allowlisted repository tasks under OS sandbox/resource bounds and bind receipt + CAS manifest | Yes | `0`, `1`, `3`, `4` |
-| `ascout review` | Run deterministic multi-language diff review (`REV001–REV012`, JS/TS, Python, Rust, Shell, JSON) | Optional (`--record`) | `0`, `1`, `4` |
-| `ascout security` | Run deterministic static security audit (`SEC001–SEC020`) plus optional pinned Gitleaks | Optional (`--record`) | `0`, `1`, `4` |
-| `ascout verify --claims <file>` | Verify structured agent completion claims against bound git state + CAS evidence | Optional (`--record`) | `0`, `1`, `3`, `4` |
-| `ascout release` | Evaluate release readiness across recorded domains without masking failures or drift | Optional (`--record`) | `0`, `1`, `3`, `4` |
+| `ascout check [--sandbox]` | Run allowlisted repository tasks (`--sandbox` enables T1 OS containment) and write a run receipt under `.ascout/runs/` | Run receipt (`ascout evidence record --from-run latest` commits to CAS) | `0`, `1`, `2`, `3`, `4` |
+| `ascout evidence record --from-run latest` | Promote the latest `check` receipt into the tamper-evident CAS `.ascout/evidence/` ledger | Yes (`--from-run`) | `0`, `1`, `2` |
+| `ascout review` | Run deterministic multi-language diff review (`REV001–REV012`, JS/TS, Python, Rust, Shell, JSON) | No | `0`, `1`, `2`, `3`, `4` |
+| `ascout security` | Run deterministic static security audit (`SEC001–SEC020`) plus optional pinned Gitleaks | No | `0`, `1`, `2`, `3`, `4` |
+| `ascout verify --claims <file>` | Verify structured agent completion claims against bound git state + CAS evidence | Optional (`--record`) | `0`, `1`, `2`, `3`, `4` |
+| `ascout release` | Evaluate release readiness across recorded CAS evidence domains without masking failures or drift | Optional (`--record`) | `0`, `1`, `2`, `3`, `4` |
 | `ascout serve [--allow-exec]` | Start loopback-only (`127.0.0.1`) Ascout Studio web UI | Via `--allow-exec` | `0`, `2` |
 | `ascout mcp` | Serve read-only JSON-RPC 2.0 MCP tools on stdio | No | `0`, `2` |
-| `ascout benchmark` | Execute Ascout's offline 5-track regression suite | Optional (`--record`) | `0`, `1`, `3` |
+| `ascout benchmark` | Execute Ascout's offline 5-track regression suite | Optional (`--record`) | `0`, `1`, `2`, `3` |
 
 ### Understanding Exit Codes
 
@@ -77,9 +78,13 @@ Create a `.ascout` claim manifest (for example `claims.json`):
 }
 ```
 
-Then run:
+First run checks and record CAS evidence (plus optional `browser --record` / `runtime --record`), then verify claims:
 
 ```bash
+node dist/cli.js check --sandbox
+node dist/cli.js evidence record --from-run latest
+node dist/cli.js review --base main --format json
+node dist/cli.js security --format json
 node dist/cli.js verify --claims claims.json --record --format json
 ```
 

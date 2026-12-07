@@ -91,7 +91,7 @@ export function extractStudioFindingsV1(
       source_kind: manifest.kind,
       evidence_id: manifest.evidence_id,
       rule_id: typeof item.rule_id === "string" ? sanitizeAssuranceTextV1(item.rule_id, repoRoot) : "UNKNOWN",
-      severity: sevRaw,
+      severity: sanitizeAssuranceTextV1(sevRaw, repoRoot),
       bucket,
       path: typeof item.path === "string" ? sanitizeAssuranceTextV1(item.path, repoRoot) : "",
       line: rawLine,
