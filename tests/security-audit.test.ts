@@ -768,4 +768,139 @@ describe("Ascout Security deterministic deep audit (engine:ascout-security-core)
       cwdSpy.mockRestore();
     }
   }, 120_000);
+
+  it("detects SEC015-SEC020, Rust attack surfaces/rules, Cargo.toml HTTP git, and skips Python md5 usedforsecurity=False", async () => {
+    expect(classifySecurityFileV1("src/main.rs")).toBe("rust");
+    expect(classifySecurityFileV1("Cargo.toml")).toBe("dependency_manifest");
+    expect(classifySecurityFileV1("Cargo.lock")).toBe("dependency_manifest");
+
+    const reconRoot = makeTempDir("ascout-rust-recon-");
+    writeFileSync(
+      join(reconRoot, "main.rs"),
+      [
+        "use axum::Router;",
+        "use std::process::Command;",
+        "use std::fs;",
+        "use sqlx::PgPool;",
+        "fn ok() {}",
+      ].join("\n"),
+    );
+    const recon = runSecurityReconV1(reconRoot);
+    expect(recon.attack_surfaces).toEqual(["database_query", "filesystem_io", "http_server", "process_exec"]);
+
+    const safeRustRoot = makeTempDir("ascout-rust-safe-recon-");
+    writeFileSync(join(safeRustRoot, "calc.rs"), "pub fn safe_calc(a: i32) -> i32 { a + 1 }\n");
+    expect(runSecurityReconV1(safeRustRoot).attack_surfaces).toEqual([]);
+
+    const files = [
+      {
+        path: "src/api.ts",
+        category: "js_ts" as const,
+        bytes: 600,
+        content: [
+          "const raw = fs.readFileSync(req.query.file);",
+          "const proxied = await fetch(req.body.url);",
+          "const claims = jwt.decode(req.headers.auth);",
+          "app.use(cors({ origin: '*', credentials: true }));",
+          "res.cookie('s', tok, { sameSite: 'none', secure: false });",
+          "const digest = createHash('sha256').update(password).digest('hex');",
+          "const matcher = new RegExp(req.query.q);",
+          "fs.rmSync(req.params.dir, { recursive: true });",
+        ].join("\n"),
+      },
+      {
+        path: "src/safe.ts",
+        category: "js_ts" as const,
+        bytes: 400,
+        content: [
+          "const payload = jwt.verify(tok, key) || jwt.decode(tok);",
+          "const safeAlg = { algorithms: ['RS256'] };",
+          "res.cookie('s', tok, { sameSite: 'none', secure: true });",
+          "const safe = scryptSync(password, salt, 32);",
+        ].join("\n"),
+      },
+      {
+        path: "app/routes.py",
+        category: "python" as const,
+        bytes: 600,
+        content: [
+          "data = open(request.args['path']).read()",
+          "r = requests.get(request.form['url'])",
+          "tok = jwt.decode(t, options={'verify_signature': False})",
+          "tok2 = jwt.decode(t, algorithms=['none'])",
+          "app.run(host='127.0.0.1', debug=True)",
+          "h = hashlib.sha256(password.encode()).hexdigest()",
+          "shutil.rmtree(request.json['dir'])",
+        ].join("\n"),
+      },
+      {
+        path: "app/loop.py",
+        category: "python" as const,
+        bytes: 120,
+        content: [
+          "# verify_signature: False",
+          "tag = hashlib.md5(blob.encode(), usedforsecurity=False).hexdigest()",
+        ].join("\n"),
+      },
+      {
+        path: "src/lib.rs",
+        category: "rust" as const,
+        bytes: 600,
+        content: [
+          'fn exec_cmd(x: &str) { std::process::Command::new("sh")',
+          '  .arg("-c").arg(format!("echo {}", x)); }',
+          'fn query_sql(db: &Db, x: &str) { db.query(format!("SELECT * FROM t WHERE id={}", x)); }',
+          "fn tls(b: ClientBuilder) -> ClientBuilder { b.danger_accept_invalid_certs(true) }",
+          "fn weak(b: &[u8]) { let _ = md5::compute(b); }",
+        ].join("\n"),
+      },
+      {
+        path: "tests/unit.rs",
+        category: "rust" as const,
+        bytes: 80,
+        content: "fn t() { let _ = md5::compute(b\"x\"); }\n",
+      },
+      {
+        path: "Cargo.toml",
+        category: "dependency_manifest" as const,
+        bytes: 120,
+        content: '# cargo\n\n[dependencies]\nunsafe_git = { git = "http://example.invalid/repo.git" }\nok = "1.0"\n',
+      },
+      {
+        path: "Cargo.lock",
+        category: "dependency_manifest" as const,
+        bytes: 40,
+        content: "version = 3\n",
+      },
+    ];
+
+    const findings = runSecurityRulesV1(files);
+    const rules = new Set(findings.map((f) => f.rule_id));
+    for (const id of ["SEC002", "SEC003", "SEC006", "SEC007", "SEC014", "SEC015", "SEC016", "SEC017", "SEC018", "SEC019", "SEC020"]) {
+      expect(rules.has(id), `expected ${id}`).toBe(true);
+    }
+    expect(findings.some((f) => f.path === "src/safe.ts")).toBe(false);
+    expect(findings.some((f) => f.path === "app/loop.py")).toBe(false);
+    expect(findings.some((f) => f.path === "tests/unit.rs")).toBe(false);
+    expect(findings.some((f) => f.path === "Cargo.lock")).toBe(false);
+
+    // Ensure SARIF catalog maps all SEC015-SEC020 metadata accurately.
+    const sarifRepo = makeTempDir("ascout-sec15-20-sarif-");
+    writeFileSync(join(sarifRepo, "api.ts"), files[0]!.content);
+    git(sarifRepo, ["init", "-q"]);
+    git(sarifRepo, ["config", "user.name", "Sec"]);
+    git(sarifRepo, ["config", "user.email", "sec@example.invalid"]);
+    git(sarifRepo, ["config", "commit.gpgsign", "false"]);
+    git(sarifRepo, ["add", "."]);
+    git(sarifRepo, ["commit", "-qm", "init"]);
+    const audit = await runSecurityAuditV1(sarifRepo, { gitleaksPath: null });
+    expect(audit.kind).toBe("report");
+    if (audit.kind === "report") {
+      const sarif = JSON.parse(renderSecurityAuditSarifV1(audit.report)) as {
+        runs: [{ tool: { driver: { rules: Array<{ id: string }> } } }];
+      };
+      const sarifIds = sarif.runs[0].tool.driver.rules.map((r) => r.id);
+      expect(sarifIds).toEqual(expect.arrayContaining(["SEC015", "SEC016", "SEC017", "SEC018", "SEC019", "SEC020"]));
+    }
+  }, 60_000);
 });

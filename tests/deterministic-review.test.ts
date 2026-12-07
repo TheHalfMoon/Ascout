@@ -18,6 +18,7 @@ import {
   runDeterministicReviewV2,
   stripJsCommentsAndStringsV2,
   stripPythonCommentsAndStringsV2,
+  stripRustCommentsAndStringsV2,
   type DeterministicReviewFileInputV2,
 } from "../src/assurance/review/deterministic-review.js";
 import {
@@ -855,4 +856,105 @@ describe("Ascout deterministic review engine (engine:ascout-review-core)", () =>
     expect(localErr.kind).toBe("error");
     expect(localErr.exit_code).toBe(2);
   }, 300_000);
+
+  it("strips Rust comments/strings/raw-strings cleanly and triggers REV009-REV012 + Rust REV003 on changed lines", () => {
+    const rustSample = [
+      "// Command::new(\"sh\") comment ignored",
+      "/* nested /* comment\n   mem::transmute(x)\n*/ ok */",
+      "fn keep_lifetime<'a>(s: &'a str, c: char, esc: char) -> &'a str {",
+      "  let _ = ('x', '\\'');",
+      '  let s1 = "line1\\\nline2\nline3";',
+      '  let s_esc = "a\\nb\\\"c";',
+      '  let s_cont = "a\\' + '\nb";',
+      '  let s2 = r#"raw\nmem::transmute(x)"#;',
+      "  let r_ident = 1;",
+      "  s",
+      "}",
+    ].join("\n");
+    const strippedRust = stripRustCommentsAndStringsV2(rustSample);
+    expect(strippedRust.split("\n")).toHaveLength(rustSample.split("\n").length);
+    expect(strippedRust).toContain("keep_lifetime<'a>(s: &'a str");
+    expect(strippedRust).toContain("let r_ident = 1;");
+    expect(strippedRust).not.toContain("transmute");
+    expect(stripRustCommentsAndStringsV2('r#"unterminated\nmem::transmute')).not.toContain("transmute");
+    expect(stripRustCommentsAndStringsV2("'\\broken\nlet ok = 1;")).toContain("let ok = 1;");
+
+    const report = runDeterministicReviewV2({
+      target_id: "repo:rev9-12",
+      head_sha: "c".repeat(40),
+      scope_kind: "commit",
+      base_ref: "b".repeat(40),
+      files: [
+        {
+          path: "src/auth.ts",
+          change_kind: "added",
+          line_semantics: "text",
+          changed_new_line_ranges: [],
+          content: [
+            "const claims = jwt.decode(req.body.tok);",
+            "const badAlg = { algorithms: ['none'] };",
+            "const data = fs.readFileSync(req.query.path);",
+            "const fetched = await fetch(req.body.target);",
+            "if (fs.existsSync(filePath)) {",
+            "  const body = fs.readFileSync(filePath);",
+            "}",
+            "if (fs.existsSync(otherPath))",
+            "  console.log(fs.readFileSync(fallbackPath));",
+          ].join("\n"),
+        },
+        {
+          path: "app/views.py",
+          change_kind: "added",
+          line_semantics: "text",
+          changed_new_line_ranges: [],
+          content: [
+            "a = jwt.decode(tok, algorithms=['none'])",
+            "b = jwt.decode(tok, options={'verify_signature': False})",
+            "d = open(request.args['p']).read()",
+            "e = requests.get(request.form['u'])",
+          ].join("\n"),
+        },
+        {
+          path: "crates/worker/src/lib.rs",
+          change_kind: "added",
+          line_semantics: "text",
+          changed_new_line_ranges: [],
+          content: [
+            'fn sh_exec(x: &str) { std::process::Command::new("sh")',
+            '  .arg("-c").arg(format!("{}", x)); }',
+            "fn no_tls(c: Builder) -> Builder { c.danger_accept_invalid_certs(true) }",
+            "unsafe fn cast(x: u64) -> f64 { std::mem::transmute::<u64, f64>(x) }",
+          ].join("\n"),
+        },
+        {
+          path: "tests/unit.rs",
+          change_kind: "added",
+          line_semantics: "text",
+          changed_new_line_ranges: [],
+          content: "unsafe fn test_ok(x: u64) -> f64 { std::mem::transmute(x) }\n",
+        },
+        {
+          path: "tests/test_views.py",
+          change_kind: "added",
+          line_semantics: "text",
+          changed_new_line_ranges: [],
+          content: "a = jwt.decode(tok, algorithms=['none'])\n",
+        },
+        {
+          path: "crates/worker/src/extra.rs",
+          change_kind: "untracked",
+          line_semantics: "text",
+          changed_new_line_ranges: [],
+          content: "unsafe fn fast_cast(x: u64) -> f64 { std::mem::transmute(x) }\n",
+        },
+      ],
+    });
+
+    const ruleIds = new Set(report.findings.map((f) => f.rule_id));
+    for (const id of ["REV003", "REV009", "REV010", "REV011", "REV012"]) {
+      expect(ruleIds.has(id), `expected ${id}`).toBe(true);
+    }
+    expect(report.findings.some((f) => f.path === "tests/unit.rs")).toBe(false);
+    expect(report.findings.filter((f) => f.rule_id === "REV011")).toHaveLength(1);
+  });
 });

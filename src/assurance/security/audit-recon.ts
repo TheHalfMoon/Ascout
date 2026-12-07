@@ -34,6 +34,7 @@ const READ_CHUNK_BYTES = 64 * 1024;
 export type SecurityFileCategoryV1 =
   | "js_ts"
   | "python"
+  | "rust"
   | "shell"
   | "github_workflow"
   | "dockerfile"
@@ -90,6 +91,8 @@ export function classifySecurityFileV1(relPath: string): SecurityFileCategoryV1 
   if (
     base === "package.json" ||
     base === "package-lock.json" ||
+    base === "cargo.toml" ||
+    base === "cargo.lock" ||
     base === "requirements.txt" ||
     /^requirements-[a-z0-9_.-]+\.txt$/u.test(base)
   ) {
@@ -97,6 +100,7 @@ export function classifySecurityFileV1(relPath: string): SecurityFileCategoryV1 
   }
   if (JS_TS_EXTS.has(ext)) return "js_ts";
   if (ext === ".py") return "python";
+  if (ext === ".rs") return "rust";
   if (ext === ".sh" || ext === ".bash") return "shell";
   if (base === ".env" || ext === ".json" || ext === ".env" || base.startsWith(".env.") || ext === ".yml" || ext === ".yaml" || ext === ".toml") {
     return "json_or_env";
@@ -190,6 +194,19 @@ function collectAttackSurfaces(
     }
     if (/\b(?:jsonwebtoken|passport|oauth|bcrypt|argon2|express-session)\b/iu.test(content)) {
       surfaces.add("auth_boundary");
+    }
+  } else if (category === "rust") {
+    if (/\b(?:actix_web|axum|warp|rocket|hyper)\b/u.test(content)) {
+      surfaces.add("http_server");
+    }
+    if (/\b(?:std|tokio)::process::Command\b/u.test(content)) {
+      surfaces.add("process_exec");
+    }
+    if (/\b(?:std|tokio)::fs\b/u.test(content)) {
+      surfaces.add("filesystem_io");
+    }
+    if (/\b(?:sqlx|rusqlite|diesel|sea_orm)\b/u.test(content)) {
+      surfaces.add("database_query");
     }
   }
 }
