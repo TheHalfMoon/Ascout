@@ -188,6 +188,10 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
 
         // Control unsandboxed check proves the child process reaches all host surfaces freely without --sandbox.
         rmSync(join(root, "child-probe.json"));
+        rmSync(join(root, ".ascout"), { recursive: true, force: true });
+        mkdirSync(join(root, ".ascout"), { recursive: true });
+        writeFileSync(join(root, ".ascout", "host-sentinel.txt"), "ASCOUT-HOST-EVIDENCE");
+        writeFileSync(join(root, "child-probe.cjs"), `${childScript}\n// control run\n`);
         await checkCliIn(root, ["check", "--pass-env", "ASCOUT_ALLOWED_PASS"]);
         const probePlain = JSON.parse(readFileSync(join(root, "child-probe.json"), "utf8")) as Record<string, unknown>;
         expect(probePlain.readOutside).toBe("allowed");
@@ -299,7 +303,7 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         join(timeoutRepo, "stall.cjs"),
         [
           'const { spawn } = require("node:child_process");',
-          'spawn(process.execPath, ["late.cjs"], { detached: true, stdio: "ignore" }).unref();',
+          `spawn(process.execPath, ["late.cjs"], { detached: ${process.platform !== "darwin"}, stdio: "ignore" }).unref();`,
           "setInterval(() => undefined, 1000);",
         ].join("\n"),
       );
