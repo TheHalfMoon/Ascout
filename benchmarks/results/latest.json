@@ -2,15 +2,15 @@
   "schema_version": 1,
   "kind": "benchmark",
   "ascout_version": "0.4.0",
-  "source_identity": "9f72c1c4fa5272f6359c9872bfdabc8d63b0e319:4e3d00831d665ef9ee4ae43dff7ae2318c9c118da0dcae976165daa9287578bb",
+  "source_identity": "07ac8774a8057af92ed4290d1a25582709e02b16:7c1857e15cf031cd02b4481fd84cad8ba71b9222577a51ee432304710f7fc437",
   "source_drifted": false,
   "outcome": "COMPLETE",
   "exit_code": 0,
   "reason_code": "BENCHMARK_ALL_PASSED",
-  "reason_text": "All 5 deterministic benchmark tracks passed in 26120ms.",
-  "total_duration_ms": 26120,
+  "reason_text": "All 5 deterministic benchmark tracks passed in 35444ms.",
+  "total_duration_ms": 35444,
   "resource_usage": {
-    "peak_rss_mb": 162.4,
+    "peak_rss_mb": 141,
     "node_version": "v24.19.0",
     "platform": "win32"
   },
@@ -29,7 +29,7 @@
       "fnr": 0,
       "holdout_total": 4,
       "holdout_passed": 4,
-      "duration_ms": 11,
+      "duration_ms": 15,
       "status": "PASS"
     },
     {
@@ -46,7 +46,7 @@
       "fnr": 0,
       "holdout_total": 4,
       "holdout_passed": 4,
-      "duration_ms": 9406,
+      "duration_ms": 15637,
       "status": "PASS"
     },
     {
@@ -63,7 +63,7 @@
       "fnr": 0,
       "holdout_total": 2,
       "holdout_passed": 2,
-      "duration_ms": 210,
+      "duration_ms": 204,
       "status": "PASS"
     },
     {
@@ -80,7 +80,7 @@
       "fnr": 0,
       "holdout_total": 3,
       "holdout_passed": 3,
-      "duration_ms": 7209,
+      "duration_ms": 7543,
       "status": "PASS"
     },
     {
@@ -97,7 +97,7 @@
       "fnr": 0,
       "holdout_total": 3,
       "holdout_passed": 3,
-      "duration_ms": 1594,
+      "duration_ms": 1979,
       "status": "PASS"
     }
   ],

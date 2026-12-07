@@ -9,7 +9,7 @@ See [`docs/POST_RELEASE_ROADMAP.md`](docs/POST_RELEASE_ROADMAP.md).
 
 ## 0.4.0 (Pre-Release Candidate — Founder-Reserved Distribution Gate)
 
-Prepared under Amendment A10 (PRs `#795–#812`; not published to npm and not tagged/published as a GitHub Release pending founder-reserved release/signing authorization; `"private": true` retained). AI reviews across every commit follow Amendment A09 and are explicitly labeled as non-human AI reviews. Changes since `0.3.2`:
+Prepared under Amendment A10 across PRs `#795–#811` and the `0.4.0` release-preparation PR (not published to npm and not tagged/published as a GitHub Release pending founder-reserved release/signing authorization; `"private": true` retained). AI reviews across every commit follow Amendment A09 and are explicitly labeled as non-human AI reviews. Changes since `0.3.2`:
 
 - **Self-assurance & Windows performance (Wave 1, PR #809):** Resolved all 6 pre-existing `SEC001` Python sidecar findings on Ascout itself (`0` self-audit findings), hardened CAS `.ascout/` directory/file containment, and optimized Windows `readTreeDigestV1` and tree walking (~2.03x faster `readTreeDigestV1`, ~2.47x faster `ascout security`).
 - **3-OS native sandbox qualification (PR #796–#799, Wave 2 PR #810):** Integrated native T1 containment runners across Linux (`bwrap`), macOS (`sandbox-exec`), and Windows (PowerShell AppContainer) under `check --sandbox` / `test --sandbox` (`docs/SANDBOX_QUALIFICATION.md`), preserving honest per-OS containment boundaries and host-control guards for unsupported reparse-point edge cases inside Windows AppContainer.

@@ -145,7 +145,8 @@ const barePublish = run(process.execPath, [barePublishCli, "bundle.json"], { cwd
 check("publish-cli: runs from the bare extracted tarball with no node_modules in or around it, and refuses missing configuration with exit 2", extract.status === 0 && !bareNodeModules && barePublish.status === 2 && barePublish.stderr.includes("GITHUB_REPOSITORY"), { extract: extract.status, extractStderr: (extract.stderr ?? "").slice(0, 300), bareNodeModules, status: barePublish.status, stderr: (barePublish.stderr ?? "").slice(0, 300) });
 
 const uninstall = run("npm", ["uninstall", "--global", "--prefix", prefix, "@thehalfmoon/ascout"]);
-const leftovers = existsSync(prefix) ? readdirSync(windows ? prefix : join(prefix, "bin")).filter((name) => name.toLowerCase().startsWith("ascout")) : [];
+const shimDir = windows ? prefix : join(prefix, "bin");
+const leftovers = existsSync(shimDir) ? readdirSync(shimDir).filter((name) => name.toLowerCase().startsWith("ascout")) : [];
 check("npm uninstall removes the package and shim", uninstall.status === 0 && !existsSync(packageDir) && !existsSync(shim) && leftovers.length === 0, { status: uninstall.status, leftovers });
 
 const passed = checks.every((entry) => entry.pass);
