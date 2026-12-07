@@ -47,6 +47,6 @@ All 9 repositories returned `release` verdict `INCOMPLETE` (`exit 4`) where comp
 
 ## 3. Honest Scope & Known Operational Limits
 
-1. **1,500-file security cap (`SECURITY_MAX_FILES = 1500`):** Large monorepos (`Orcel`, `Bostan`, `MedScale`, and `Private Repo B`) hit the deterministic 1,500-file cap and correctly exit `4` (`INCOMPLETE`) rather than falsely claiming complete coverage when clean (`exit 0` only when 0 findings and all supported files scanned).
+1. **1,500-file security cap (`SECURITY_MAX_FILES = 1500`):** Large monorepos (`Orcel`, `Bostan`, `MedScale`, and `Private Repo B`) hit the deterministic 1,500-file cap (`coverage.state = "PARTIAL"`). Static `ascout security` scans always exit `4` (`INCOMPLETE`, `NO_FINDINGS_STATIC_PARTIAL_COVERAGE`) when 0 findings are detected—even under 1,500 files—because static rules alone never claim absence of vulnerabilities (`exit 0` is reserved for full release/check gates).
 2. **Large single-commit diffs (`review --commit HEAD`):** Huge initial/squash commits on `Zain`, `Montral`, `MedScale`, and `Private Repo B` exceeded the 120s Windows subprocess budget under the dogfooding harness; incremental branch diffs (`--base main`) complete cleanly within seconds.
 3. **Rule heuristics vs runtime proof:** Static rules (`SEC001–SEC020`) establish candidate attack surfaces and insecure sinks (plus pattern matches in inline unit-test modules inside Rust `.rs` files such as `tests.rs` / `state.rs`); exploitability still requires context review or runtime verification.

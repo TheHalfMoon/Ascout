@@ -42,9 +42,9 @@ Run all commands from the root of a supported Git repository with a clean commit
 | --- | --- | --- | --- |
 | `ascout doctor` | Inspect toolchain, runtimes, config, and repository health | No | `0`, `2` |
 | `ascout check [--sandbox]` | Run allowlisted repository tasks (`--sandbox` enables T1 OS containment) and write a run receipt under `.ascout/runs/` | Run receipt (`ascout evidence record --from-run latest` commits to CAS) | `0`, `1`, `2`, `3`, `4` |
-| `ascout evidence record --from-run latest` | Promote the latest `check` receipt into the tamper-evident CAS `.ascout/evidence/` ledger | Yes (`--from-run`) | `0`, `1`, `2` |
+| `ascout evidence record --from-run latest` | Promote the latest `check` receipt into the tamper-evident CAS `.ascout/evidence/` ledger | Yes (`--from-run`) | `0`, `2` |
 | `ascout review` | Run deterministic multi-language diff review (`REV001–REV012`, JS/TS, Python, Rust, Shell, JSON) | No | `0`, `1`, `2`, `3`, `4` |
-| `ascout security` | Run deterministic static security audit (`SEC001–SEC020`) plus optional pinned Gitleaks | No | `0`, `1`, `2`, `3`, `4` |
+| `ascout security` | Run deterministic static security audit (`SEC001–SEC020`) plus optional pinned Gitleaks (always `INCOMPLETE` / exit `4` on zero findings per partial static coverage) | No | `1`, `2`, `3`, `4` |
 | `ascout verify --claims <file>` | Verify structured agent completion claims against bound git state + CAS evidence | Optional (`--record`) | `0`, `1`, `2`, `3`, `4` |
 | `ascout release` | Evaluate release readiness across recorded CAS evidence domains without masking failures or drift | Optional (`--record`) | `0`, `1`, `2`, `3`, `4` |
 | `ascout serve [--allow-exec]` | Start loopback-only (`127.0.0.1`) Ascout Studio web UI | Via `--allow-exec` | `0`, `2` |
