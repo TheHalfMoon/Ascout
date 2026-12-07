@@ -10,10 +10,12 @@ import {
 import { TEST_PLAN_DEFAULT_PROFILE } from "../assurance/test/test-plan-command.js";
 import { ASCOUT_PACKAGE_VERSION } from "../version.js";
 import {
+  computeCapabilitiesToolV1,
   computeEvidenceToolV1,
   computeLastCheckToolV1,
   computePolicyToolV1,
   computeReleaseToolV1,
+  computeSbomToolV1,
 } from "./read-tools.js";
 
 /**
@@ -27,7 +29,8 @@ export { ASCOUT_PACKAGE_VERSION };
 export const MCP_MAX_MESSAGE_BYTES = 64 * 1024;
 export const MCP_MAX_RESULT_BYTES = 4 * 1024 * 1024;
 export const MCP_PROTOCOL_VERSION = "2025-11-25";
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
+const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = MCP_SUPPORTED_PROTOCOL_VERSIONS;
 /**
  * From 2025-11-25 (SEP-1303), invalid tool input is a tool execution error the model can read and
  * correct, not a protocol error. Earlier versions keep the protocol error they always had.
@@ -43,6 +46,8 @@ export const MCP_TOOL_LIMITS_MS = Object.freeze({
   ascout_last_check: 60_000,
   ascout_evidence: 15_000,
   ascout_release: 30_000,
+  ascout_sbom: 15_000,
+  ascout_capabilities: 5_000,
 });
 type ToolName = keyof typeof MCP_TOOL_LIMITS_MS;
 
@@ -56,6 +61,8 @@ const TOOLS: readonly { name: ToolName; description: string }[] = [
   { name: "ascout_last_check", description: "What the newest completed `ascout check` run recorded, and whether its recorded source state equals the working tree now. A record on disk, never re-verified: assurance is always NONE." },
   { name: "ascout_evidence", description: "Ascout stored CAS evidence ledger and local SHA-256 integrity status. Read-only, never re-executes tasks: assurance is always NONE." },
   { name: "ascout_release", description: "Ascout release readiness evaluation across stored CAS evidence (record=false). Read-only, never re-executes tasks: assurance is always NONE." },
+  { name: "ascout_sbom", description: "Ascout deterministic CycloneDX 1.5 SBOM, local SPDX license summary, and offline OSV matches across lockfiles. Read-only: assurance is always NONE." },
+  { name: "ascout_capabilities", description: "Ascout machine-readable capability manifest (supported claim predicates, rule IDs, provenance formats, and integrations). Read-only: assurance is always NONE." },
 ];
 
 export type McpAssuranceV1 = "INCOMPLETE" | "FINDINGS" | "DRIFT" | "COMPLETE" | "NONE";
@@ -69,7 +76,9 @@ export function assuranceForV1(tool: ToolName, exitCode: number): McpAssuranceV1
     tool === "ascout_policy" ||
     tool === "ascout_last_check" ||
     tool === "ascout_evidence" ||
-    tool === "ascout_release"
+    tool === "ascout_release" ||
+    tool === "ascout_sbom" ||
+    tool === "ascout_capabilities"
   ) {
     return "NONE";
   }
@@ -127,6 +136,8 @@ export function serveMcpV1(options: McpServerOptionsV1): Promise<number> {
       case "ascout_last_check": return Promise.resolve(computeLastCheckToolV1(options.root));
       case "ascout_evidence": return Promise.resolve(computeEvidenceToolV1(options.root));
       case "ascout_release": return computeReleaseToolV1(options.root);
+      case "ascout_sbom": return Promise.resolve(computeSbomToolV1(options.root));
+      case "ascout_capabilities": return Promise.resolve(computeCapabilitiesToolV1(MCP_SUPPORTED_PROTOCOL_VERSIONS));
     }
   };
   const runTool = options.runTool ?? defaultRunTool;

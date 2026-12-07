@@ -148,7 +148,7 @@ describe("UA-P06-T14 ascout security (with deterministic engine and exits from A
     expect(() => parseCliArgs(["review", "--publish"])).toThrow(/read-only/u);
     expect(usageText().split("\n").slice(0, 6)).toEqual([
       "Usage:",
-      "  ascout init",
+      "  ascout init [--agent <target|all>] [--hooks] [--ci]",
       "  ascout doctor [--format json|terminal]",
       "  ascout check [--allow-changed-command-surface] [--clean-env | --sandbox] [--pass-env NAME]... [--format json|agent]",
       "  ascout review [--staged | --commit <ref> | --base <ref> [--head <ref>] | --local-model | --remote-model [--dry-run] | --export-task <path> | --ingest <findings.json>] [--format json|terminal]",
