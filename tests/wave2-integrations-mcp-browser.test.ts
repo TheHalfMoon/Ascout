@@ -281,8 +281,13 @@ describe("Wave 2: universal integrations, MCP read tools, and sandboxed browser 
     });
 
     // 6. Real sandboxed local browser E2E against ephemeral 127.0.0.1 server
-    const server = createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    const server = createServer((req, res) => {
+      if (req.url === "/favicon.ico") {
+        res.writeHead(204, { connection: "close" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", connection: "close" });
       res.end(
         '<!doctype html><html><head><title>Ascout W2</title></head><body><h1>Ascout Verified</h1><input aria-label="note" value="ready"/></body></html>',
       );
@@ -323,13 +328,14 @@ describe("Wave 2: universal integrations, MCP read tools, and sandboxed browser 
         request_id: "r4",
         session_id: "w2-e2e-session",
         kind: "console",
-        statement: "no errors",
+        statement: "no console errors observed",
         timeout_ms: 5_000,
       });
-      expect(["passed", "unavailable", "failed"]).toContain(consoleRes.status);
+      expect(consoleRes.status).toBe("passed");
     } finally {
       await runtime.dispose();
+      server.closeAllConnections();
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
-  }, 60_000);
+  }, 120_000);
 });

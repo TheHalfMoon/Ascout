@@ -153,7 +153,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Resolves `value` as an agent integration target name, or returns null when invalid. */
+/** Returns true when `value` is a supported agent integration target name. */
 export function isAgentIntegrationTargetV1(value: string): value is AgentIntegrationTargetV1 {
   return (AGENT_INTEGRATION_TARGETS as readonly string[]).includes(value);
 }

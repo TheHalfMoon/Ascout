@@ -352,7 +352,7 @@ export async function computeReleaseToolV1(root: string): Promise<CommandResultV
   }
 }
 
-const MAX_LOCKFILE_READ_BYTES = 2 * 1024 * 1024;
+const MAX_LOCKFILE_READ_BYTES = 16 * 1024 * 1024;
 const LOCKFILE_CANDIDATES = [
   "package-lock.json",
   "pnpm-lock.yaml",
