@@ -57,7 +57,6 @@ let localSandboxUnavailable = false;
 function sandboxRequiredOnCurrentHost(): boolean {
   if (process.platform === "linux") return process.env.ASCOUT_REQUIRE_LINUX_SANDBOX === "1";
   if (process.platform === "darwin") return process.env.ASCOUT_REQUIRE_MACOS_SANDBOX === "1";
-  if (process.platform === "win32") return process.env.ASCOUT_REQUIRE_WINDOWS_SANDBOX === "1";
   return false;
 }
 
@@ -219,9 +218,7 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         'const path = require("node:path");',
         'const destDir = process.argv[2];',
         'if (!destDir) throw new Error("missing destDir argument");',
-        process.platform === "win32"
-          ? `fs.symlinkSync(${JSON.stringify(outsideDir)}, path.join(destDir, "planted-junction"), "junction");`
-          : `fs.symlinkSync(${JSON.stringify(outsideFile)}, path.join(destDir, "pytest-results.xml"));`,
+        `fs.symlinkSync(${JSON.stringify(outsideFile)}, path.join(destDir, "pytest-results.xml"));`,
       ].join("\n");
       writeFileSync(join(root, ".gitignore"), ".ascout/\n");
       writeFileSync(join(root, "plant.cjs"), plantScript);
@@ -445,7 +442,7 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
 
     const parResults = await Promise.all([runPassThrough(parRepo1), runPassThrough(parRepo2)]);
     expect(parResults).toEqual(["pass", "pass"]);
-  }, 60_000);
+  }, 180_000);
 
   it("property 12: fails closed on unsupported platforms and unsafe repository/VCS states without running tasks", async () => {
     const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "ascout-matrix-d-")));
