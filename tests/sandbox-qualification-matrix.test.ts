@@ -192,7 +192,8 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         mkdirSync(join(root, ".ascout"), { recursive: true });
         writeFileSync(join(root, ".ascout", "host-sentinel.txt"), "ASCOUT-HOST-EVIDENCE");
         writeFileSync(join(root, "child-probe.cjs"), `${childScript}\n// control run\n`);
-        await checkCliIn(root, ["check", "--pass-env", "ASCOUT_ALLOWED_PASS"]);
+        const plain = await checkCliIn(root, ["check"]);
+        expect(plain.code, plain.stderr).not.toBe(2);
         const probePlain = JSON.parse(readFileSync(join(root, "child-probe.json"), "utf8")) as Record<string, unknown>;
         expect(probePlain.readOutside).toBe("allowed");
         expect(probePlain.readCred).toBe("allowed");
@@ -201,6 +202,7 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         expect(probePlain.writeAscout).toBe("allowed");
         expect(existsSync(join(root, ".ascout", "unauth.txt"))).toBe(true);
         expect(probePlain.loopback).toBe("allowed");
+        expect(probePlain.envCanary).toBe("host-canary-99");
       } finally {
         server.close();
         if (prevSecret === undefined) delete process.env.ASCOUT_HOST_SECRET_CANARY;
