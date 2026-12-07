@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { defaultRunSafeGitBufferV2 } from "../review/git-review-scope.js";
 
 import { redactSecretMarkers } from "../../browser/secret-markers.js";
 import { composeSourceState } from "../../check.js";
@@ -446,6 +446,17 @@ export function loadClaimManifestV1(
     if (item.allow_skipped !== undefined && typeof item.allow_skipped !== "boolean") {
       return { kind: "error", message: `claims[${i}].allow_skipped must be a boolean.` };
     }
+    let requiredDomains: EvidenceKindV1[] | undefined;
+    if (item.required_domains !== undefined) {
+      if (
+        !Array.isArray(item.required_domains) ||
+        item.required_domains.length === 0 ||
+        item.required_domains.some((k) => typeof k !== "string" || !(EVIDENCE_KINDS as readonly string[]).includes(k))
+      ) {
+        return { kind: "error", message: `claims[${i}].required_domains must contain valid Ascout evidence kinds.` };
+      }
+      requiredDomains = [...new Set(item.required_domains as readonly EvidenceKindV1[])];
+    }
     if (item.domain !== undefined && (typeof item.domain !== "string" || !(REGRESSION_DOMAINS as readonly string[]).includes(item.domain))) {
       return { kind: "error", message: `claims[${i}].domain must be one of check, test, browser, runtime.` };
     }
@@ -496,6 +507,7 @@ export function loadClaimManifestV1(
       ...(typeof item.pr_number === "number" ? { pr_number: item.pr_number } : {}),
       ...(typeof item.environment_name === "string" ? { environment_name: item.environment_name.trim() } : {}),
       ...(kinds === undefined ? {} : { kinds }),
+      ...(requiredDomains === undefined ? {} : { required_domains: requiredDomains }),
     });
   }
 
@@ -700,6 +712,28 @@ function refutedPredicate(
   };
 }
 
+function validateClaimPathsArrayV1(
+  canonicalRoot: string,
+  rawPaths: unknown,
+  label: string,
+): readonly string[] {
+  if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+    throw new Error(`${label} predicate must include at least one contained path.`);
+  }
+  const claimed: string[] = [];
+  for (const rawEntry of rawPaths) {
+    if (typeof rawEntry !== "string") {
+      throw new Error(`${label} path entries must be strings.`);
+    }
+    const entryCheck = validateContainedClaimPathV1(canonicalRoot, rawEntry, `${label} path`, false);
+    if (entryCheck.kind === "error") {
+      throw new Error(entryCheck.message);
+    }
+    claimed.push(entryCheck.pathRel);
+  }
+  return [...new Set(claimed)];
+}
+
 function checkRevisionAndEnvBindings(
   id: string,
   predicate: ClaimPredicateInputV1,
@@ -791,25 +825,12 @@ export async function verifyClaimsV1(
       continue;
     }
     if (predicate.kind === "files_changed" || predicate.kind === "files_created" || predicate.kind === "files_deleted") {
-      if (!Array.isArray(predicate.paths) || predicate.paths.length === 0) {
-        throw new Error(`${predicate.kind} predicate must include at least one contained path.`);
-      }
-      const claimed: string[] = [];
-      for (const rawEntry of predicate.paths) {
-        if (typeof rawEntry !== "string") {
-          throw new Error(`${predicate.kind} path entries must be strings.`);
-        }
-        const entryCheck = validateContainedClaimPathV1(canonicalRoot, rawEntry, `${predicate.kind} path`, false);
-        if (entryCheck.kind === "error") {
-          throw new Error(entryCheck.message);
-        }
-        claimed.push(entryCheck.pathRel);
-      }
-      const uniqueClaimed = [...new Set(claimed)];
+      const uniqueClaimed = validateClaimPathsArrayV1(canonicalRoot, predicate.paths, predicate.kind);
       if (predicate.kind === "files_created") {
         const failed = uniqueClaimed.filter((p) => {
           const kind = changeKindByPath.get(p);
-          return (kind !== "added" && kind !== "untracked") || !existsSync(join(canonicalRoot, p));
+          const st = lstatSync(join(canonicalRoot, p), { bigint: true, throwIfNoEntry: false });
+          return (kind !== "added" && kind !== "untracked") || st === undefined || st.isSymbolicLink() || !st.isFile();
         });
         results.push(
           failed.length === 0
@@ -833,9 +854,10 @@ export async function verifyClaimsV1(
         continue;
       }
       if (predicate.kind === "files_deleted") {
-        const failed = uniqueClaimed.filter(
-          (p) => changeKindByPath.get(p) !== "deleted" || existsSync(join(canonicalRoot, p)),
-        );
+        const failed = uniqueClaimed.filter((p) => {
+          const st = lstatSync(join(canonicalRoot, p), { bigint: true, throwIfNoEntry: false });
+          return changeKindByPath.get(p) !== "deleted" || st !== undefined;
+        });
         results.push(
           failed.length === 0
             ? {
@@ -902,7 +924,7 @@ export async function verifyClaimsV1(
         const chosen = byId.get(base.supporting_evidence_refs[0]!)!;
         const payload = readVerifiedCasJson(canonicalRoot, chosen, readCas);
         const tasks = extractTaskRecords(payload);
-        if (tasks !== null && tasks.length > 0) {
+        if (tasks !== null) {
           const hasPassingTestTask = tasks.some(
             (t) => taskPassed(t) && typeof t.task_id === "string" && /test/iu.test(t.task_id),
           );
@@ -919,12 +941,12 @@ export async function verifyClaimsV1(
           }
         }
         if (isPlainRecord(payload)) {
-          const executed =
-            typeof payload.executed === "number"
-              ? payload.executed
-              : typeof payload.tests_run === "number"
-                ? payload.tests_run
-                : null;
+          let executed: number | null = null;
+          if (typeof payload.executed === "number") {
+            executed = payload.executed;
+          } else if (typeof payload.tests_run === "number") {
+            executed = payload.tests_run;
+          }
           const skipped = typeof payload.skipped === "number" ? payload.skipped : 0;
           if (executed === 0) {
             results.push(
@@ -1570,32 +1592,57 @@ export async function verifyClaimsV1(
     }
 
     if (predicate.kind === "dependencies_installed") {
+      if (storeTampered || predicate.evidence_id !== undefined) {
+        results.push(
+          evaluateManifestBackedPredicate(
+            id,
+            "dependencies_installed",
+            ["check", "test"],
+            predicate.evidence_id,
+            true,
+            startSource,
+            listed.manifests,
+            statusById,
+            storeTampered,
+          ),
+        );
+        continue;
+      }
       const lockCandidates = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "requirements.txt"];
-      const hasLock = lockCandidates.some((f) => existsSync(join(canonicalRoot, f)));
-      const hasInstallDir = existsSync(join(canonicalRoot, "node_modules")) || existsSync(join(canonicalRoot, "target"));
+      const hasLock = lockCandidates.some((f) => {
+        const st = lstatSync(join(canonicalRoot, f), { bigint: true, throwIfNoEntry: false });
+        return st !== undefined && !st.isSymbolicLink() && st.isFile();
+      });
+      const hasInstallDir = ["node_modules", "target"].some((d) => {
+        const abs = join(canonicalRoot, d);
+        const st = lstatSync(abs, { bigint: true, throwIfNoEntry: false });
+        if (st === undefined || st.isSymbolicLink() || !st.isDirectory()) return false;
+        return readdirSync(abs).length > 0;
+      });
       if (hasLock && hasInstallDir) {
         results.push({
           id,
           kind: "dependencies_installed",
           status: "VERIFIED",
           reason_code: "DEPENDENCIES_INSTALLED",
-          detail: "Repository lockfile and local dependency installation directory exist.",
+          detail: "Repository lockfile and non-empty physical dependency installation directory exist.",
           supporting_evidence_refs: [gitRef],
           contradicting_evidence_refs: [],
         });
       } else {
-        const fallback = evaluateManifestBackedPredicate(
-          id,
-          "dependencies_installed",
-          ["check", "test"],
-          predicate.evidence_id,
-          true,
-          startSource,
-          listed.manifests,
-          statusById,
-          storeTampered,
+        results.push(
+          evaluateManifestBackedPredicate(
+            id,
+            "dependencies_installed",
+            ["check", "test"],
+            undefined,
+            true,
+            startSource,
+            listed.manifests,
+            statusById,
+            storeTampered,
+          ),
         );
-        results.push(fallback);
       }
       continue;
     }
@@ -1640,14 +1687,9 @@ export async function verifyClaimsV1(
         );
         continue;
       }
-      let resolvedSha = "";
-      try {
-        resolvedSha = execFileSync("git", ["rev-parse", "--verify", `${sha}^{commit}`], {
-          cwd: canonicalRoot,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-        }).trim();
-      } catch {
+      const revParse = defaultRunSafeGitBufferV2(canonicalRoot, ["rev-parse", "--verify", `${sha}^{commit}`]);
+      const resolvedSha = revParse.ok ? revParse.stdout.toString("utf8").trim() : "";
+      if (resolvedSha.length === 0) {
         results.push(
           refutedPredicate(
             id,
@@ -1660,12 +1702,9 @@ export async function verifyClaimsV1(
         continue;
       }
       if (predicate.commit_subject !== undefined) {
-        const subject = execFileSync("git", ["show", "-s", "--format=%s", resolvedSha], {
-          cwd: canonicalRoot,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-        }).trim();
-        if (!subject.includes(predicate.commit_subject)) {
+        const showRes = defaultRunSafeGitBufferV2(canonicalRoot, ["show", "-s", "--format=%s", resolvedSha]);
+        const subject = showRes.stdout.toString("utf8").trim();
+        if (!showRes.ok || !subject.includes(predicate.commit_subject)) {
           results.push(
             refutedPredicate(
               id,
@@ -1678,17 +1717,19 @@ export async function verifyClaimsV1(
           continue;
         }
       }
-      if (predicate.paths !== undefined && predicate.paths.length > 0) {
-        const changedInCommit = new Set(
-          execFileSync("git", ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", resolvedSha], {
-            cwd: canonicalRoot,
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
-          })
-            .split(/\r?\n/u)
-            .filter(Boolean),
-        );
-        const missingPaths = predicate.paths.filter((p) => !changedInCommit.has(p));
+      if (predicate.paths !== undefined) {
+        const claimedPaths = validateClaimPathsArrayV1(canonicalRoot, predicate.paths, "git_commit_verified");
+        const diffTree = defaultRunSafeGitBufferV2(canonicalRoot, [
+          "diff-tree",
+          "-m",
+          "--no-commit-id",
+          "--name-only",
+          "-r",
+          "--root",
+          resolvedSha,
+        ]);
+        const changedInCommit = new Set(diffTree.stdout.toString("utf8").split(/\r?\n/u).filter(Boolean));
+        const missingPaths = claimedPaths.filter((p) => !changedInCommit.has(p));
         if (missingPaths.length > 0) {
           results.push(
             refutedPredicate(
@@ -1759,11 +1800,31 @@ export async function verifyClaimsV1(
     }
 
     if (predicate.kind === "project_completed") {
+      if (predicate.evidence_id !== undefined) {
+        results.push(
+          evaluateManifestBackedPredicate(
+            id,
+            "project_completed",
+            ["release"],
+            predicate.evidence_id,
+            true,
+            startSource,
+            listed.manifests,
+            statusById,
+            storeTampered,
+          ),
+        );
+        continue;
+      }
+      const reqDomains = predicate.required_domains ?? ["check", "review"];
+      if (!Array.isArray(reqDomains) || reqDomains.length === 0) {
+        throw new Error("project_completed predicate requires a non-empty list of valid evidence kinds.");
+      }
       const releaseEv = evaluateManifestBackedPredicate(
         id,
         "project_completed",
         ["release"],
-        predicate.evidence_id,
+        undefined,
         true,
         startSource,
         listed.manifests,
@@ -1774,10 +1835,11 @@ export async function verifyClaimsV1(
         results.push(releaseEv);
         continue;
       }
-      const reqDomains = predicate.required_domains ?? ["check", "review"];
       const domainSupport: string[] = [];
       const blocked: string[] = [];
-      let missingOrIncomplete: string | null = null;
+      let topIssue: { readonly code: string; readonly detail: string; readonly rank: number } | null = null;
+      const issueRank = (cls: ClaimClassificationV1): number =>
+        cls === "INVALID_EVIDENCE" ? 3 : cls === "STALE_EVIDENCE" ? 2 : 1;
       for (const dom of reqDomains) {
         const sub = evaluateManifestBackedPredicate(
           id,
@@ -1795,7 +1857,14 @@ export async function verifyClaimsV1(
         } else if (sub.status === "REFUTED") {
           blocked.push(...sub.contradicting_evidence_refs);
         } else {
-          missingOrIncomplete = `${dom}:${sub.reason_code}`;
+          const rank = issueRank(classifyPredicateResultV1(sub.status, sub.reason_code));
+          if (topIssue === null || rank > topIssue.rank) {
+            topIssue = {
+              code: rank >= 2 ? sub.reason_code : "INSUFFICIENT_DOMAIN_EVIDENCE",
+              detail: `${dom}:${sub.reason_code}`,
+              rank,
+            };
+          }
         }
       }
       if (blocked.length > 0) {
@@ -1808,13 +1877,13 @@ export async function verifyClaimsV1(
             [...new Set(blocked)],
           ),
         );
-      } else if (missingOrIncomplete !== null) {
+      } else if (topIssue !== null) {
         results.push(
           incompletePredicate(
             id,
             "project_completed",
-            "INSUFFICIENT_DOMAIN_EVIDENCE",
-            `Project completion cannot be confirmed (${missingOrIncomplete}).`,
+            topIssue.code,
+            `Project completion cannot be confirmed (${topIssue.detail}).`,
           ),
         );
       } else {

@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -131,13 +132,30 @@ describe("evidence provenance, DSSE/in-toto/Sigstore signing, and store migratio
     const nonJsonEnv = signDsseEnvelopeV1("text/plain", Buffer.from("not json", "utf8"), kp1.privateKeyPem);
     expect(verifyDsseEnvelopeV1(nonJsonEnv, [{ publicKeyPem: kp1.publicKeyPem, trustTier: "LOCAL_PINNED_KEY" }]).statement).toBeNull();
 
-    // Sigstore v0.3 bundle wrap + verify
+    // Sigstore v0.3 bundle wrap + verify (and missing hint fails closed)
     const bundle = wrapSigstoreBundleV03V1(signed, kp1.publicKeyPem);
     expect(verifySigstoreBundleV03V1(bundle, [{ publicKeyPem: kp1.publicKeyPem, trustTier: "SIGSTORE_VERIFIED" }])).toMatchObject({
       verified: true,
       trust_tier: "SIGSTORE_VERIFIED",
     });
     expect(verifySigstoreBundleV03V1({ bad: true }, [])).toMatchObject({
+      verified: false,
+      reason_code: "MALFORMED_ENVELOPE",
+    });
+    const x25519Keys = generateKeyPairSync("x25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    expect(
+      verifyDsseEnvelopeV1(signed, [{ publicKeyPem: x25519Keys.publicKey, trustTier: "LOCAL_PINNED_KEY", keyId: kp1.keyId }]),
+    ).toMatchObject({ verified: false, reason_code: "NO_TRUSTED_SIGNATURE" });
+    const badBundleNoHint = {
+      ...bundle,
+      verificationMaterial: { publicKey: { hint: "" } },
+    };
+    expect(
+      verifySigstoreBundleV03V1(badBundleNoHint, [{ publicKeyPem: kp1.publicKeyPem, trustTier: "SIGSTORE_VERIFIED" }]),
+    ).toMatchObject({
       verified: false,
       reason_code: "MALFORMED_ENVELOPE",
     });
@@ -257,7 +275,10 @@ describe("evidence provenance, DSSE/in-toto/Sigstore signing, and store migratio
     const outFile = join(repo, "att.bundle.json");
     writeFileSync(keyFile, kp.privateKeyPem, "utf8");
 
+    expect(() => parseEvidenceSubcommandArgsV1([])).toThrow();
+    expect(() => parseEvidenceSubcommandArgsV1(["list", "--out", "x.json"])).toThrow();
     expect(() => parseEvidenceSubcommandArgsV1(["attest", "a", "b"])).toThrow();
+    expect(() => parseEvidenceSubcommandArgsV1(["attest", "all"])).toThrow();
     expect(() => parseEvidenceSubcommandArgsV1(["attest", "--envelope", "bogus"])).toThrow();
     expect(() => parseEvidenceSubcommandArgsV1(["attest", "--key"])).toThrow();
     expect(() => parseEvidenceSubcommandArgsV1(["list", "--envelope", "dsse"])).toThrow();
@@ -307,6 +328,11 @@ describe("evidence provenance, DSSE/in-toto/Sigstore signing, and store migratio
     writeFileSync(join(repo, ".ascout", "evidence", "corrupt.json"), "{bad", "utf8");
     expect(await runEvidenceCommandV1(repo, parseEvidenceSubcommandArgsV1(["migrate"]), io)).toBe(1);
     expect(stdErr.join("")).toContain("corrupt=1");
+    await expect(attestEvidenceV1(repo, "all")).rejects.toThrow("requires a single evidence id");
+    expect(verifyEvidenceAttestationV1(repo, "all", {}, [])).toMatchObject({
+      verified: false,
+      reason_code: "MANIFEST_NOT_VERIFIED",
+    });
     await expect(attestEvidenceV1(repo, "missing-id")).rejects.toThrow("Refusing to attest");
     expect(verifyEvidenceAttestationV1(repo, "missing-id", {}, [])).toMatchObject({
       verified: false,

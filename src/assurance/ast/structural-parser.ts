@@ -101,13 +101,11 @@ export function isLineInRangesV1(line: number, ranges: readonly LineRangeV1[]): 
 /** Extracts JS/TS test quality and skipped/focused issues (REV013 / REV014). */
 export function findJsTsTestIssuesV1(source: string, strippedJs: string): readonly StructuralIssueV1[] {
   const strippedLines = strippedJs.split("\n");
-  const rawLines = source.split("\n");
   const issues: StructuralIssueV1[] = [];
 
   for (let i = 0; i < strippedLines.length; i += 1) {
     const lineNo = i + 1;
     const code = strippedLines[i]!;
-    const raw = rawLines[i]!;
 
     if (/(?<![.\w$])(?:(?:it|test|describe)\.(?:skip|only|todo|fixme)|xit|xtest|fit)\s*\(/u.test(code)) {
       issues.push({
@@ -162,8 +160,7 @@ export function findJsTsTestIssuesV1(source: string, strippedJs: string): readon
       });
     }
 
-    const hasAssertion = /\b(?:expect|assert|should|rejects|resolves)\b/u.test(block.body) ||
-      /\bexpect\b/u.test(raw);
+    const hasAssertion = /\b(?:expect|assert|should|rejects|resolves)\b/u.test(block.body);
     if (!hasAssertion) {
       issues.push({
         rule_id: "REV013",
@@ -212,8 +209,14 @@ export function findPythonTestIssuesV1(strippedPython: string): readonly Structu
     const defMatch = /^(\s*)def\s+test_[A-Za-z0-9_]*\s*\(/u.exec(rawLine);
     if (defMatch === null) continue;
     const baseIndent = defMatch[1]!.length;
+    let bodyStart = i + 1;
+    if (!rawLine.trimEnd().endsWith(":")) {
+      while (bodyStart < codeLines.length && !codeLines[bodyStart - 1]!.trimEnd().endsWith(":")) {
+        bodyStart += 1;
+      }
+    }
     const bodyLines: string[] = [];
-    for (let j = i + 1; j < codeLines.length; j += 1) {
+    for (let j = bodyStart; j < codeLines.length; j += 1) {
       const next = codeLines[j]!;
       if (next.trim().length === 0) continue;
       const indentMatch = /^(\s*)/u.exec(next)!;
@@ -275,6 +278,7 @@ export function findRustTestIssuesV1(strippedRust: string): readonly StructuralI
     }
 
     if (!/^#\s*\[\s*(?:tokio::)?test\b/u.test(trimmed)) continue;
+    const adjacentAttrs = [codeLines[i - 1] ?? "", trimmed, codeLines[i + 1] ?? ""].join("\n");
     const block = extractBraceBlock(codeLines, i);
     if (block === null) continue;
     const bodyTrimmed = block.body.replace(/[\s;]/gu, "");
@@ -287,7 +291,7 @@ export function findRustTestIssuesV1(strippedRust: string): readonly StructuralI
         message: "Rust #[test] function body is empty.",
         remediation: "Implement assertions inside the #[test] function.",
       });
-    } else if (!/\b(?:assert|assert_eq|assert_ne|panic)!/u.test(block.body) && !/\bshould_panic\b/u.test(trimmed)) {
+    } else if (!/\b(?:assert|assert_eq|assert_ne|panic)!/u.test(block.body) && !/\bshould_panic\b/u.test(adjacentAttrs)) {
       issues.push({
         rule_id: "REV013",
         severity: "high",
@@ -485,8 +489,8 @@ export function findHiddenBidiAndPromptInjectionIssuesV1(
       continue;
     }
     if (
-      !/\bphrase\s*:\s*["']/u.test(line) &&
-      !/^\s*(?:\/\/|#|\*)\s*[^(\n]*\(\s*["'][^"']*["']\s*\)/u.test(line) &&
+      !/\bkind\s*:\s*["'](?:AUTHORITY_OVERRIDE|ROLE_REASSIGNMENT|TOOL_EFFECT_CLAIM)["']/u.test(line) &&
+      !/stays a raw observation/u.test(line) &&
       PROMPT_OVERRIDE_PATTERNS.some((re) => re.test(line))
     ) {
       issues.push({

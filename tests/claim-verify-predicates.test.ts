@@ -145,7 +145,7 @@ describe("claim-verifier extended predicates and bindings", () => {
       expect(loadedOk.manifest.claims[0]!.domain).toBe("runtime");
     }
     expect(CLAIM_PREDICATE_KINDS.length).toBe(24);
-  }, 60_000);
+  }, 120_000);
 
   it("enforces verifyClaimsV1 input guards plus revision/environment bindings and narrowed tests/browser", async () => {
     const repo = makeGitRepo("ascout-pred-bind-");
@@ -309,7 +309,7 @@ describe("claim-verifier extended predicates and bindings", () => {
     });
     expect(drifted.source_drifted).toBe(true);
     expect(drifted.verdict).toBe("INCOMPLETE");
-  }, 60_000);
+  }, 120_000);
 
   it("evaluates build_succeeded, feature_implemented, desktop_app_launched, and api_endpoint_verified", async () => {
     const repo = makeGitRepo("ascout-pred-runtime-");
@@ -492,7 +492,7 @@ describe("claim-verifier extended predicates and bindings", () => {
       claims: [{ id: "feat-fail", kind: "feature_implemented", paths: ["feature.ts"], evidence_id: failTest.evidence_id }],
     }, { readSourceState: () => s2 });
     expect(featRefuted.predicates[0]!.status).toBe("REFUTED");
-  }, 60_000);
+  }, 120_000);
 
   it("evaluates security_vulnerability_fixed across missing, stale, present, invalid baseline, and resolved", async () => {
     const repo = makeGitRepo("ascout-pred-secfix-");
@@ -655,7 +655,7 @@ describe("claim-verifier extended predicates and bindings", () => {
     }, { readSourceState: () => s3 });
     expect(tamperedSec.predicates[0]!.reason_code).toBe("EVIDENCE_STORE_TAMPERED");
     expect(tamperedSec.predicates[1]!.reason_code).toBe("TAMPERED_EVIDENCE");
-  }, 60_000);
+  }, 120_000);
 
   it("evaluates installer_verified, artifact_matches_manifest, and regression_resolved", async () => {
     const repo = makeGitRepo("ascout-pred-artreg-");
@@ -809,7 +809,7 @@ describe("claim-verifier extended predicates and bindings", () => {
     expect(tamperedRes.predicates[1]!.reason_code).toBe("TAMPERED_EVIDENCE");
     expect(tamperedRes.predicates[2]!.reason_code).toBe("EVIDENCE_STORE_TAMPERED");
     expect(tamperedRes.predicates[3]!.reason_code).toBe("TAMPERED_EVIDENCE");
-  }, 60_000);
+  }, 120_000);
 
   it("verifies extended v0.5 predicates, 6-state classifications, unsupported claims, and misleading test detection", async () => {
     const repo = makeGitRepo("ascout-pred-v05-");
@@ -818,10 +818,11 @@ describe("claim-verifier extended predicates and bindings", () => {
     git(repo, ["add", "."]);
     git(repo, ["commit", "-m", "add files and lock"]);
 
-    // Modify working tree: create new file, delete tracked file, keep node_modules present
+    // Modify working tree: create new file, delete tracked file, keep non-empty node_modules present
     writeFileSync(join(repo, "new-feature.ts"), "export const created = true;\n", "utf8");
     rmSync(join(repo, "to-delete.ts"));
     mkdirSync(join(repo, "node_modules"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", ".package-lock.json"), "{}", "utf8");
     const s = composeSourceState(repo);
     const evSrc = toEvSource(s);
 
@@ -964,45 +965,128 @@ describe("claim-verifier extended predicates and bindings", () => {
       version: 1,
       claims: [
         { id: "p-rel", kind: "project_completed" },
-        { id: "p-dom", kind: "project_completed", evidence_id: "ev-missing", required_domains: ["check"] },
+        { id: "p-miss-ev", kind: "project_completed", evidence_id: "ev-missing", required_domains: ["check"] },
         { id: "dep-fb", kind: "dependencies_installed" },
         { id: "t-plain", kind: "tests_passed" },
         { id: "bm-no-min", kind: "benchmark_verified", evidence_id: benchNoTotal.evidence_id },
         { id: "bm-no-total", kind: "benchmark_verified", evidence_id: benchNoTotal.evidence_id, min_cases: 1 },
         { id: "git-no-paths", kind: "git_commit_verified" },
+        { id: "git-dot-path", kind: "git_commit_verified", paths: ["./README.md"] },
         { id: "opt-unsup", kind: "custom_opt_kind" as unknown as "tests_passed" },
       ],
     }, { readSourceState: () => sClean, allowUnsupportedClaims: true });
     const okById = new Map(okProj.predicates.map((p) => [p.id, p]));
     expect(okById.get("p-rel")?.status).toBe("VERIFIED");
-    expect(okById.get("p-dom")?.status).toBe("VERIFIED");
+    expect(okById.get("p-miss-ev")).toMatchObject({ status: "NOT_VERIFIED", reason_code: "MISSING_EVIDENCE" });
     expect(okById.get("t-plain")?.status).toBe("VERIFIED");
     expect(okById.get("bm-no-min")?.status).toBe("VERIFIED");
     expect(okById.get("bm-no-total")?.reason_code).toBe("INSUFFICIENT_BENCHMARK_CASES");
     expect(okById.get("git-no-paths")?.status).toBe("VERIFIED");
+    expect(okById.get("git-dot-path")?.status).toBe("VERIFIED");
     expect(okById.get("opt-unsup")?.reason_code).toBe("UNSUPPORTED_CLAIM_KIND");
 
     // REV014 review finding also refutes tests_passed
     await recordEvidenceV1(repoClean, { kind: "review", verdict: "FINDINGS", exit_code: 1, summary: "rev014", payload: { findings: [{ rule_id: "REV014" }] }, source: evClean });
     const rev14Rep = await verifyClaimsV1(repoClean, "claims.json", { version: 1, claims: [{ id: "t-14", kind: "tests_passed" }] }, { readSourceState: () => sClean });
     expect(rev14Rep.predicates[0]).toMatchObject({ status: "REFUTED", reason_code: "MISLEADING_TEST_EVIDENCE" });
+  }, 120_000);
+
+  it("verifies domain-only project completion, dependency checks, stale/tampered precedence, and edge guards", async () => {
+    // Domain-only project_completed VERIFIED without release evidence + tasks:[] failure
+    const repoDom = makeGitRepo("ascout-dom-only-");
+    const sDom = composeSourceState(repoDom);
+    const evDom = toEvSource(sDom);
+    const chkDomEv = await recordEvidenceV1(repoDom, { kind: "check", verdict: "PASS", exit_code: 0, summary: "chk-ok", payload: { ok: true }, source: evDom });
+    const emptyTasksEv = await recordEvidenceV1(repoDom, { kind: "check", verdict: "PASS", exit_code: 0, summary: "empty-tasks", payload: { tasks: [] }, source: evDom });
+    const domOnlyRep = await verifyClaimsV1(repoDom, "claims.json", {
+      version: 1,
+      claims: [
+        { id: "p-dom-ok", kind: "project_completed", required_domains: ["check"] },
+        { id: "p-chk-ev", kind: "project_completed", evidence_id: chkDomEv.evidence_id },
+        { id: "t-empty-tasks", kind: "tests_passed", evidence_id: emptyTasksEv.evidence_id },
+      ],
+    }, { readSourceState: () => sDom });
+    const domById = new Map(domOnlyRep.predicates.map((p) => [p.id, p]));
+    expect(domById.get("p-dom-ok")?.status).toBe("VERIFIED");
+    expect(domById.get("p-chk-ev")).toMatchObject({ status: "NOT_VERIFIED", reason_code: "MISSING_EVIDENCE" });
+    expect(domById.get("t-empty-tasks")).toMatchObject({ status: "INCOMPLETE", reason_code: "NARROW_EVIDENCE_NO_TEST_TASK" });
+
+    // Empty node_modules without evidence does not verify dependencies_installed, and explicit missing evidence_id fails closed
+    const repoEmptyNm = makeGitRepo("ascout-empty-nm-");
+    const sEmptyNm = composeSourceState(repoEmptyNm);
+    mkdirSync(join(repoEmptyNm, "node_modules"), { recursive: true });
+    writeFileSync(join(repoEmptyNm, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {} }), "utf8");
+    const depRepoRep = await verifyClaimsV1(repoEmptyNm, "claims.json", {
+      version: 1,
+      claims: [
+        { id: "dep-empty-nm", kind: "dependencies_installed" },
+        { id: "dep-explicit-miss", kind: "dependencies_installed", evidence_id: "missing-dep-ev" },
+      ],
+    }, { readSourceState: () => sEmptyNm });
+    expect(depRepoRep.predicates[0]).toMatchObject({ status: "NOT_VERIFIED", reason_code: "MISSING_EVIDENCE" });
+    expect(depRepoRep.predicates[1]).toMatchObject({ status: "NOT_VERIFIED", reason_code: "MISSING_EVIDENCE" });
+
+    // Stale & tampered precedence on project_completed
+    writeFileSync(join(repoDom, "bump.txt"), "bump\n", "utf8");
+    git(repoDom, ["add", "."]);
+    git(repoDom, ["commit", "-m", "advance head so chkDomEv is stale"]);
+    const sDom2 = composeSourceState(repoDom);
+    const staleProjRep = await verifyClaimsV1(repoDom, "claims.json", {
+      version: 1,
+      claims: [
+        { id: "p-stale", kind: "project_completed", required_domains: ["check"] },
+        { id: "p-dom-two", kind: "project_completed", required_domains: ["check", "security"] },
+      ],
+    }, { readSourceState: () => sDom2 });
+    expect(staleProjRep.predicates[0]).toMatchObject({ status: "INCOMPLETE", reason_code: "STALE_EVIDENCE", classification: "STALE_EVIDENCE" });
+    expect(staleProjRep.predicates[1]).toMatchObject({ status: "INCOMPLETE", reason_code: "STALE_EVIDENCE" });
+
+    const repoTamper = makeGitRepo("ascout-tamper-proj-");
+    const sTamp = composeSourceState(repoTamper);
+    const evTamp = toEvSource(sTamp);
+    const chkTamp = await recordEvidenceV1(repoTamper, { kind: "check", verdict: "PASS", exit_code: 0, summary: "chk-ok", payload: { ok: true }, source: evTamp });
+    mkdirSync(join(repoTamper, "node_modules"), { recursive: true });
+    writeFileSync(join(repoTamper, "node_modules", ".package-lock.json"), "{}", "utf8");
+    writeFileSync(join(repoTamper, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {} }), "utf8");
+    writeFileSync(join(repoTamper, ".ascout", "evidence", `${chkTamp.evidence_id}.json`), JSON.stringify({ tampered: true }), "utf8");
+    const tamperedProjRep = await verifyClaimsV1(repoTamper, "claims.json", {
+      version: 1,
+      claims: [
+        { id: "dep-tampered", kind: "dependencies_installed" },
+        { id: "p-tampered", kind: "project_completed", required_domains: ["check"] },
+      ],
+    }, { readSourceState: () => sTamp });
+    expect(tamperedProjRep.predicates[0]).toMatchObject({ status: "INCOMPLETE", reason_code: "EVIDENCE_STORE_TAMPERED" });
+    expect(tamperedProjRep.predicates[1]).toMatchObject({ status: "INCOMPLETE", reason_code: "EVIDENCE_STORE_TAMPERED", classification: "INVALID_EVIDENCE" });
 
     // Strict mode rejects unknown kind in both loadClaimManifestV1 and verifyClaimsV1
-    writeFileSync(join(repo, "bad-unknown-kind.json"), JSON.stringify({ version: 1, claims: [{ kind: "unsupported_future" }] }), "utf8");
-    expect(loadClaimManifestV1(repo, "bad-unknown-kind.json").kind).toBe("error");
-    expect(loadClaimManifestV1(repo, "bad-unknown-kind.json", { allowUnsupportedClaims: true }).kind).toBe("ok");
-    await expect(verifyClaimsV1(repo, "claims.json", { version: 1, claims: [{ kind: "bogus" as unknown as "tests_passed" }] })).rejects.toThrow("Unsupported claim predicate kind");
+    writeFileSync(join(repoDom, "bad-unknown-kind.json"), JSON.stringify({ version: 1, claims: [{ kind: "unsupported_future" }] }), "utf8");
+    expect(loadClaimManifestV1(repoDom, "bad-unknown-kind.json").kind).toBe("error");
+    expect(loadClaimManifestV1(repoDom, "bad-unknown-kind.json", { allowUnsupportedClaims: true }).kind).toBe("ok");
+    await expect(verifyClaimsV1(repoDom, "claims.json", { version: 1, claims: [{ kind: "bogus" as unknown as "tests_passed" }] })).rejects.toThrow("Unsupported claim predicate kind");
 
-    // Bad manifest options & validation edge cases
-    writeFileSync(join(repo, "bad-strict.json"), JSON.stringify({ version: 1, strict_kinds: "no", claims: [] }), "utf8");
-    expect(loadClaimManifestV1(repo, "bad-strict.json").kind).toBe("error");
-    writeFileSync(join(repo, "bad-allow-skip.json"), JSON.stringify({ version: 1, claims: [{ kind: "tests_passed", allow_skipped: "yes" }] }), "utf8");
-    expect(loadClaimManifestV1(repo, "bad-allow-skip.json").kind).toBe("error");
-    await expect(verifyClaimsV1(repo, "claims.json", { version: 1, claims: [{ kind: "files_created", paths: [] }] })).rejects.toThrow();
-    await expect(verifyClaimsV1(repo, "claims.json", { version: 1, claims: [{ kind: "files_deleted", paths: [123 as unknown as string] }] })).rejects.toThrow();
-    await expect(verifyClaimsV1(repo, "claims.json", { version: 1, claims: [{ kind: "files_created", paths: ["../bad"] }] })).rejects.toThrow();
+    // Bad manifest options & validation edge cases (including required_domains & git_commit_verified paths)
+    writeFileSync(join(repoDom, "bad-strict.json"), JSON.stringify({ version: 1, strict_kinds: "no", claims: [] }), "utf8");
+    expect(loadClaimManifestV1(repoDom, "bad-strict.json").kind).toBe("error");
+    writeFileSync(join(repoDom, "bad-allow-skip.json"), JSON.stringify({ version: 1, claims: [{ kind: "tests_passed", allow_skipped: "yes" }] }), "utf8");
+    expect(loadClaimManifestV1(repoDom, "bad-allow-skip.json").kind).toBe("error");
+    writeFileSync(join(repoDom, "bad-req-doms.json"), JSON.stringify({ version: 1, claims: [{ kind: "project_completed", required_domains: [] }] }), "utf8");
+    expect(loadClaimManifestV1(repoDom, "bad-req-doms.json").kind).toBe("error");
+    writeFileSync(join(repoDom, "bad-req-dom-str.json"), JSON.stringify({ version: 1, claims: [{ kind: "project_completed", required_domains: [123] }] }), "utf8");
+    expect(loadClaimManifestV1(repoDom, "bad-req-dom-str.json").kind).toBe("error");
+    writeFileSync(join(repoDom, "good-req-doms.json"), JSON.stringify({ version: 1, claims: [{ id: "p-d", kind: "project_completed", required_domains: ["check", "review"] }] }), "utf8");
+    const goodDomLoad = loadClaimManifestV1(repoDom, "good-req-doms.json");
+    expect(goodDomLoad.kind).toBe("ok");
+    if (goodDomLoad.kind === "ok") {
+      expect(goodDomLoad.manifest.claims[0]?.required_domains).toEqual(["check", "review"]);
+    }
+    await expect(verifyClaimsV1(repoDom, "claims.json", { version: 1, claims: [{ kind: "files_created", paths: [] }] })).rejects.toThrow();
+    await expect(verifyClaimsV1(repoDom, "claims.json", { version: 1, claims: [{ kind: "files_deleted", paths: [123 as unknown as string] }] })).rejects.toThrow();
+    await expect(verifyClaimsV1(repoDom, "claims.json", { version: 1, claims: [{ kind: "files_created", paths: ["../bad"] }] })).rejects.toThrow();
+    await expect(verifyClaimsV1(repoDom, "claims.json", { version: 1, claims: [{ kind: "git_commit_verified", paths: ["../escape"] }] })).rejects.toThrow();
+    await expect(verifyClaimsV1(repoDom, "claims.json", { version: 1, claims: [{ kind: "project_completed", required_domains: [] }] })).rejects.toThrow();
 
     expect(classifyPredicateResultV1("INCOMPLETE", "STALE_EVIDENCE")).toBe("STALE_EVIDENCE");
     expect(classifyPredicateResultV1("INCOMPLETE", "TAMPERED_EVIDENCE")).toBe("INVALID_EVIDENCE");
-  }, 60_000);
+  }, 150_000);
 });

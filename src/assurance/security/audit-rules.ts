@@ -1175,6 +1175,23 @@ function scanDependencyManifest(file: ScannedSecurityFileV1, out: SecurityAuditF
         });
       }
     }
+    const osvNpmMatches = matchOfflineOsvAdvisoriesV1(collectLockfilePackagesForFileV1(file.path, file.content));
+    for (const match of osvNpmMatches) {
+      const exactKnown = KNOWN_OFFLINE_ADVISORIES.get(match.package.name)?.badVersions.includes(match.package.version) === true;
+      if (exactKnown) continue;
+      pushFinding(out, {
+        rule_id: "SEC023",
+        cwe: "CWE-1395",
+        severity: match.advisory.severity,
+        confidence: "high",
+        category: "supply_chain",
+        path: file.path,
+        line: match.package.line,
+        message: `Offline OSV advisory ${match.advisory.id} for "${match.package.name}@${match.package.version}": ${match.advisory.summary}`,
+        excerpt: match.package.purl,
+        remediation: `Upgrade "${match.package.name}" to >= ${match.advisory.fixed} and regenerate the lockfile.`,
+      });
+    }
     return;
   }
 

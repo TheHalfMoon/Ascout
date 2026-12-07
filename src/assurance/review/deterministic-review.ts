@@ -891,7 +891,9 @@ function reviewJsTsFile(
     }
   }
   // REV013, REV014, REV015, REV017: Structural test/stub/benchmark accountability checks.
-  emitChangedStructuralIssuesV2(out, rawLines, changed, findJsTsTestIssuesV1(content, stripped), file.path);
+  if (testFile) {
+    emitChangedStructuralIssuesV2(out, rawLines, changed, findJsTsTestIssuesV1(content, stripped), file.path);
+  }
   emitChangedStructuralIssuesV2(
     out,
     rawLines,

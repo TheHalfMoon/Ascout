@@ -67,19 +67,21 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
       'it("empty", () => {});',
       'it("fn-empty", function() {});',
       'test("no-assert", () => { const a = 1 + 2; });',
+      'it("should expect X", () => { doWork(); });',
       'it("catch-swallow", () => { try { expect(1).toBe(2); } catch {} });',
       'it("tauto", () => { expect(true).toBe(true); const x = 1; expect(x).toEqual(x); });',
       'it.skip("skipped", () => { expect(1).toBe(1); });',
       'test.only("focused", () => { expect(1).toBe(1); });',
     ].join("\n");
     const jsIssues = findJsTsTestIssuesV1(jsTestCode, stripJsCommentsAndStringsV2(jsTestCode));
-    expect(jsIssues.filter((i) => i.rule_id === "REV013").length).toBeGreaterThanOrEqual(5);
+    expect(jsIssues.filter((i) => i.rule_id === "REV013").length).toBeGreaterThanOrEqual(6);
     expect(jsIssues.filter((i) => i.rule_id === "REV014").length).toBe(2);
 
     // Unclosed brace / non-block attribute / non-block test lines handled cleanly
     expect(findJsTsTestIssuesV1("it('unclosed', () => {\n  const a = 1;", "it('unclosed', () => {\n  const a = 1;")).toEqual([]);
     expect(extractRustTestLineRangesV1("#[cfg(test)]\nmod decl;")).toEqual([]);
     expect(findRustTestIssuesV1("#[test]\nfn decl();")).toEqual([]);
+    expect(findRustTestIssuesV1("#[test]")).toEqual([]);
 
     // Python tests
     const pyTestCode = [
@@ -96,6 +98,8 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     const pyIssues = findPythonTestIssuesV1(stripPythonCommentsAndStringsV2(pyTestCode));
     expect(pyIssues.some((i) => i.rule_id === "REV014")).toBe(true);
     expect(pyIssues.filter((i) => i.rule_id === "REV013").length).toBeGreaterThanOrEqual(3);
+    const pyMl = ["def test_multiline(", "    client,", "):", "    pass"].join("\n");
+    expect(findPythonTestIssuesV1(stripPythonCommentsAndStringsV2(pyMl)).some((i) => i.rule_id === "REV013")).toBe(true);
 
     // Rust tests & cfg(test) extraction
     const rsCode = [
@@ -119,6 +123,8 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     const rsTestIssues = findRustTestIssuesV1(rsStripped);
     expect(rsTestIssues.some((i) => i.rule_id === "REV014")).toBe(true);
     expect(rsTestIssues.filter((i) => i.rule_id === "REV013").length).toBe(3);
+    const rsShouldPanic = ["#[should_panic]", "#[test]", "fn panics_helper() { helper_call(); }"].join("\n");
+    expect(findRustTestIssuesV1(stripRustCommentsAndStringsV2(rsShouldPanic))).toEqual([]);
 
     // Production stubs skipped for tests and Rust #[cfg(test)], flagged in production
     const rsProdStubs = findProductionStubIssuesV1("rust", "src/lib.rs", rsCode.split("\n"), rsStripped.split("\n"), ranges);
@@ -148,6 +154,7 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     const supTs = [`// ${"@ts-"}${"ignore"}`, `/* ${"es"}${"lint-dis"}${"able"} */`];
     expect(findGateSuppressionIssuesV1("src/a.ts", supTs).length).toBe(2);
     expect(findGateSuppressionIssuesV1(".github/workflows/ci.yml", ["      continue-on-error: true", "      run: npm test || true"]).length).toBe(2);
+    expect(findGateSuppressionIssuesV1("scripts/test.sh", ["vitest --passWithNoTests"]).length).toBe(1);
     expect(findGateSuppressionIssuesV1("tsconfig.json", ['{ "compilerOptions": { "strict": false } }']).length).toBe(1);
     expect(findGateSuppressionIssuesV1("tests/a.test.ts", supTs)).toEqual([]);
 
@@ -199,6 +206,20 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
           content: '{ "compilerOptions": { "strict": false } }\n',
         },
         {
+          path: "tests/sample.test.ts",
+          change_kind: "added",
+          line_semantics: "text",
+          changed_new_line_ranges: [],
+          content: `${jsTestCode}\n`,
+        },
+        {
+          path: "src/non-test-helper.ts",
+          change_kind: "added",
+          line_semantics: "text",
+          changed_new_line_ranges: [],
+          content: 'export function it(desc: string, fn: () => void) { void desc; void fn; }\nit("call-in-src", () => {});\n',
+        },
+        {
           path: "src/unchanged-issue.ts",
           change_kind: "modified",
           line_semantics: "text",
@@ -213,6 +234,8 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     expect(ruleIds.has("REV015")).toBe(true);
     expect(ruleIds.has("REV016")).toBe(true);
     expect(ruleIds.has("REV018")).toBe(true);
+    expect(revReport.findings.some((f) => f.rule_id === "REV013" && f.path === "src/non-test-helper.ts")).toBe(false);
+    expect(revReport.findings.some((f) => f.rule_id === "REV013" && f.path === "tests/sample.test.ts")).toBe(true);
   });
 
   it("parses pnpm/yarn/Cargo/requirements lockfiles, matches offline OSV, emits CycloneDX SBOM & SPDX audit, and enforces SEC021–SEC023 + shards", async () => {
@@ -276,9 +299,14 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
             integrity: "sha512-AAAA",
           },
           "node_modules/lodash": {
-            version: "4.17.20",
-            resolved: "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",
+            version: "4.17.18",
+            resolved: "https://registry.npmjs.org/lodash/-/lodash-4.17.18.tgz",
             integrity: "sha512-BBBB",
+          },
+          "node_modules/minimist": {
+            version: "1.2.5",
+            resolved: "https://registry.npmjs.org/minimist/-/minimist-1.2.5.tgz",
+            integrity: "sha512-MMMM",
           },
         },
       }),
@@ -300,9 +328,9 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
       join(repo, "yarn.lock"),
       [
         "# yarn lockfile v1",
-        "lodash@^4.17.20:",
-        '  version "4.17.20"',
-        '  resolved "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"',
+        "lodash@^4.17.18:",
+        '  version "4.17.18"',
+        '  resolved "https://registry.npmjs.org/lodash/-/lodash-4.17.18.tgz"',
         "  integrity sha512-BBBB",
         "",
         "ua-parser-js@^0.7.29:",
@@ -315,6 +343,7 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     writeFileSync(
       join(repo, "Cargo.lock"),
       [
+        "# Cargo.lock header",
         "[[package]]",
         'name = "time"',
         'version = "0.2.20"',
@@ -336,6 +365,8 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     expect(sbom.specVersion).toBe("1.5");
     expect(sbom.components.length).toBeGreaterThanOrEqual(6);
 
+    const pnpmPkgs = collectLockfilePackagesForFileV1("pnpm-lock.yaml", readFileSync(join(repo, "pnpm-lock.yaml"), "utf8"));
+    expect(pnpmPkgs[0]?.resolved_url).toBe("http://insecure.example/minimist-1.2.5.tgz");
     const cargoPkgs = collectLockfilePackagesForFileV1("Cargo.lock", readFileSync(join(repo, "Cargo.lock"), "utf8"));
     const osvMatches = matchOfflineOsvAdvisoriesV1(cargoPkgs);
     expect(osvMatches.some((m) => m.advisory.id === "RUSTSEC-2020-0071")).toBe(true);
@@ -346,7 +377,9 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     mkdirSync(join(repo, "node_modules", "missing-lic"), { recursive: true });
     mkdirSync(join(repo, "node_modules", "no-key"), { recursive: true });
     mkdirSync(join(repo, "node_modules", "bad-json"), { recursive: true });
+    mkdirSync(join(repo, "node_modules", "empty-pkg"), { recursive: true });
     mkdirSync(join(repo, "node_modules", ".bin"), { recursive: true });
+    writeFileSync(join(repo, "node_modules", "@not-a-dir"), "x", "utf8");
     writeFileSync(join(repo, "node_modules", "@org", "copyleft-pkg", "package.json"), JSON.stringify({ name: "@org/copyleft-pkg", version: "1.0.0", license: "GPL-3.0" }));
     writeFileSync(join(repo, "node_modules", "ok-mit", "package.json"), JSON.stringify({ name: "ok-mit", version: "1.0.0", license: "MIT" }));
     writeFileSync(join(repo, "node_modules", "no-license", "package.json"), JSON.stringify({ name: "no-license", version: "1.0.0", license: "" }));
@@ -362,6 +395,9 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     // Rust #[cfg(test)] secret exclusion + SEC021 + SEC022 + SEC023
     mkdirSync(join(repo, ".github", "workflows"), { recursive: true });
     mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(join(repo, "tests"), { recursive: true });
+    writeFileSync(join(repo, ".env"), "APP_MODE=test\n", "utf8");
+    writeFileSync(join(repo, "tests", "unit.ts"), "export const unitOk = 1;\n", "utf8");
     writeFileSync(
       join(repo, ".github", "workflows", "noperm.yml"),
       "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hi\n",
@@ -387,6 +423,7 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     expect(rules.has("SEC021")).toBe(true);
     expect(rules.has("SEC022")).toBe(true);
     expect(rules.has("SEC023")).toBe(true);
+    expect(findings.some((f) => f.rule_id === "SEC023" && f.path === "package-lock.json")).toBe(true);
     // Rust #[cfg(test)] fake key must not emit SEC008!
     expect(findings.some((f) => f.rule_id === "SEC008" && f.path === "src/main.rs")).toBe(false);
 
@@ -416,7 +453,8 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
       expect(auditShard.report.limitations.some((l) => l.includes("slice 1/2"))).toBe(true);
     }
     expect((await computeSecurityV1(repo, null)).exit_code).toBe(1);
-    expect((await computeSecurityV1(repo, null, undefined, { maxFiles: 50, shard: { index: 1, total: 2 } })).exit_code).toBe(1);
+    const ac = new AbortController();
+    expect((await computeSecurityV1(repo, null, ac.signal, { maxFiles: 50, shard: { index: 1, total: 2 } })).exit_code).toBe(1);
 
     const origCwd = process.cwd();
     const outSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
@@ -424,6 +462,7 @@ describe("deterministic agent accountability (REV013–REV018), supply chain, SB
     try {
       process.chdir(repo);
       expect([1, 4]).toContain(await runCli(["security", "--format", "sarif", "--max-files", "50", "--shard", "1/2"]));
+      expect([1, 4]).toContain(await runCli(["security", "--format", "json"]));
     } finally {
       process.chdir(origCwd);
       outSpy.mockRestore();

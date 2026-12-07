@@ -104,7 +104,7 @@ export function classifySecurityFileV1(relPath: string): SecurityFileCategoryV1 
   if (ext === ".py") return "python";
   if (ext === ".rs") return "rust";
   if (ext === ".sh" || ext === ".bash") return "shell";
-  if (base === ".env" || ext === ".json" || ext === ".env" || base.startsWith(".env.") || ext === ".yml" || ext === ".yaml" || ext === ".toml") {
+  if (base === ".env" || ext === ".json" || base.startsWith(".env.") || ext === ".yml" || ext === ".yaml" || ext === ".toml") {
     return "json_or_env";
   }
   return null;

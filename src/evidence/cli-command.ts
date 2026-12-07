@@ -224,6 +224,7 @@ export function parseEvidenceSubcommandArgsV1(args: readonly string[]): Evidence
   if (sub === "attest") {
     if (positionals.length > 1) throw new Error("ascout evidence attest accepts at most one evidence id.");
     const id = positionals[0] ?? "latest";
+    if (id.toLowerCase() === "all") throw new Error("ascout evidence attest requires a single evidence id or 'latest'.");
     return {
       action: "attest",
       id,

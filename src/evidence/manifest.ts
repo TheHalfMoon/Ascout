@@ -1336,6 +1336,9 @@ export async function attestEvidenceV1(
   idOrLatest: string,
   options: AttestEvidenceOptionsV1 = {},
 ): Promise<AttestEvidenceResultV1> {
+  if (idOrLatest.trim().toLowerCase() === "all") {
+    throw new Error("attestEvidenceV1 requires a single evidence id or 'latest'.");
+  }
   const root = resolve(repoRoot);
   const verified = verifyEvidenceV1(root, idOrLatest);
   const item = verified.items[0];
@@ -1398,6 +1401,17 @@ export function verifyEvidenceAttestationV1(
   trustedKeys: readonly TrustedVerificationKeyV1[],
   options: { readonly expectedNonce?: string } = {},
 ): VerifyAttestationResultV1 {
+  if (idOrLatest.trim().toLowerCase() === "all") {
+    return {
+      verified: false,
+      evidence_id: idOrLatest,
+      manifest_status: "INCOMPLETE",
+      trust_tier: "UNSIGNED",
+      matched_key_id: null,
+      reason_code: "MANIFEST_NOT_VERIFIED",
+      issues: ["Attestation verification requires a single evidence id or 'latest'."],
+    };
+  }
   const root = resolve(repoRoot);
   const evVerify = verifyEvidenceV1(root, idOrLatest);
   const item = evVerify.items[0]!;

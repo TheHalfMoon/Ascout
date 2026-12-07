@@ -347,7 +347,13 @@ export function verifyDsseEnvelopeV1(
       if (sigEntry.keyid.length > 0 && sigEntry.keyid !== derivedId) {
         continue;
       }
-      if (verify(null, pae, pubKey, sigBytes) && TRUST_TIER_RANK[candidate.trustTier] > TRUST_TIER_RANK[bestTier]) {
+      let sigOk = false;
+      try {
+        sigOk = verify(null, pae, pubKey, sigBytes);
+      } catch {
+        sigOk = false;
+      }
+      if (sigOk && TRUST_TIER_RANK[candidate.trustTier] > TRUST_TIER_RANK[bestTier]) {
         bestTier = candidate.trustTier;
         matchedKeyId = derivedId;
       }
@@ -403,6 +409,9 @@ export function verifySigstoreBundleV03V1(
     !isPlainRecord(bundle) ||
     bundle.mediaType !== SIGSTORE_BUNDLE_MEDIA_TYPE_V03 ||
     !isPlainRecord(bundle.verificationMaterial) ||
+    !isPlainRecord(bundle.verificationMaterial.publicKey) ||
+    typeof bundle.verificationMaterial.publicKey.hint !== "string" ||
+    bundle.verificationMaterial.publicKey.hint.trim().length === 0 ||
     bundle.dsseEnvelope === undefined
   ) {
     return {

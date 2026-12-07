@@ -1,5 +1,6 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
+import { readBoundedRegularFileV1 } from "../../evidence/cas-store.js";
 
 export type LockEcosystemV1 = "npm" | "cargo" | "pypi";
 
@@ -131,11 +132,12 @@ export const BUILTIN_OFFLINE_OSV_ADVISORIES_V1: readonly OfflineOsvAdvisoryV1[] 
 const COPYLEFT_RE = /\b(?:AGPL|GPL|LGPL|SSPL|EUPL|OSL|CPL|EPL-1\.0)\b/iu;
 
 function encodePurl(ecosystem: LockEcosystemV1, name: string, version: string): string {
-  const normalizedName = name.startsWith("@")
-    ? `%40${name.slice(1).replace("/", "%2F")}`
-    : ecosystem === "pypi"
-      ? name.toLowerCase()
-      : name;
+  let normalizedName = name;
+  if (name.startsWith("@")) {
+    normalizedName = `%40${name.slice(1).replace("/", "%2F")}`;
+  } else if (ecosystem === "pypi") {
+    normalizedName = name.toLowerCase();
+  }
   return `pkg:${ecosystem}/${normalizedName}@${version}`;
 }
 
@@ -234,9 +236,9 @@ export function parsePnpmLockPurlsV1(relPath: string, content: string): readonly
       continue;
     }
     if (current === null) continue;
-    const tarball = /^\s+tarball:\s*["']?([^"'\s]+)["']?/u.exec(raw);
+    const tarball = /\btarball:\s*["']?([^"'\s,}]+)["']?/u.exec(raw);
     if (tarball !== null) current.resolved_url = tarball[1]!;
-    const integrity = /^\s+integrity:\s*["']?([^"'\s]+)["']?/u.exec(raw);
+    const integrity = /\bintegrity:\s*["']?([^"'\s,}]+)["']?/u.exec(raw);
     if (integrity !== null) current.integrity = integrity[1]!;
   }
   flush();
@@ -397,6 +399,11 @@ export function collectLockfilePackagesForFileV1(relPath: string, content: strin
   return [];
 }
 
+function readContainedLockJsonOrTextV1(absPath: string, maxBytes = 16 * 1024 * 1024): string | null {
+  const read = readBoundedRegularFileV1(absPath, maxBytes);
+  return read.kind === "ok" ? read.bytes.toString("utf8") : null;
+}
+
 /** Generates a native CycloneDX 1.5 JSON SBOM directly from repository lockfiles without external tools. */
 export function generateCycloneDxSbomV1(
   repoRoot: string,
@@ -404,23 +411,22 @@ export function generateCycloneDxSbomV1(
 ): CycloneDxSbomV1 {
   let appName = basename(repoRoot);
   let appVersion = "0.0.0";
-  try {
-    const parsed = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { name?: unknown; version?: unknown };
-    if (typeof parsed.name === "string" && parsed.name.length > 0) appName = parsed.name;
-    if (typeof parsed.version === "string" && parsed.version.length > 0) appVersion = parsed.version;
-  } catch {
-    // Keep fallback metadata when root package.json is absent or unreadable.
+  const pkgRaw = readContainedLockJsonOrTextV1(join(repoRoot, "package.json"), 1024 * 1024);
+  if (pkgRaw !== null) {
+    try {
+      const parsed = JSON.parse(pkgRaw) as { name?: unknown; version?: unknown };
+      if (typeof parsed.name === "string" && parsed.name.length > 0) appName = parsed.name;
+      if (typeof parsed.version === "string" && parsed.version.length > 0) appVersion = parsed.version;
+    } catch {
+      // Keep fallback metadata when root package.json cannot be parsed.
+    }
   }
 
   const seen = new Set<string>();
   const components: CycloneDxComponentV1[] = [];
   for (const name of ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "requirements.txt"]) {
-    let rawLock: string;
-    try {
-      rawLock = readFileSync(join(repoRoot, name), "utf8");
-    } catch {
-      continue;
-    }
+    const rawLock = readContainedLockJsonOrTextV1(join(repoRoot, name));
+    if (rawLock === null) continue;
     for (const pkg of collectLockfilePackagesForFileV1(name, rawLock)) {
       if (seen.has(pkg.purl)) continue;
       seen.add(pkg.purl);
@@ -453,33 +459,41 @@ export function generateCycloneDxSbomV1(
   };
 }
 
-/** Audits installed node_modules package licenses offline without network calls. */
+/** Audits installed node_modules package licenses offline cleanly without following symlinks. */
 export function auditLocalSpdxLicensesV1(repoRoot: string): SpdxLicenseAuditV1 {
   const nm = join(repoRoot, "node_modules");
   const permissive: SpdxLicenseFindingV1[] = [];
   const copyleft: SpdxLicenseFindingV1[] = [];
   const unknown: SpdxLicenseFindingV1[] = [];
-  let topEntries: string[];
-  try {
-    topEntries = readdirSync(nm).sort();
-  } catch {
+  const nmStat = lstatSync(nm, { bigint: true, throwIfNoEntry: false });
+  if (nmStat === undefined || nmStat.isSymbolicLink() || !nmStat.isDirectory()) {
     return { scanned_packages: 0, permissive, copyleft, unknown };
   }
 
   const pkgDirs: string[] = [];
-  for (const entry of topEntries) {
+  for (const entry of readdirSync(nm).sort()) {
     if (entry.startsWith(".")) continue;
     const full = join(nm, entry);
+    const entryStat = lstatSync(full, { bigint: true, throwIfNoEntry: false });
+    if (entryStat === undefined || entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
     if (entry.startsWith("@")) {
-      for (const scoped of readdirSync(full).sort()) pkgDirs.push(join(full, scoped));
+      for (const scoped of readdirSync(full).sort()) {
+        const scopedFull = join(full, scoped);
+        const scopedStat = lstatSync(scopedFull, { bigint: true, throwIfNoEntry: false });
+        if (scopedStat !== undefined && !scopedStat.isSymbolicLink() && scopedStat.isDirectory()) {
+          pkgDirs.push(scopedFull);
+        }
+      }
     } else {
       pkgDirs.push(full);
     }
   }
 
   for (const dir of pkgDirs) {
+    const pkgRaw = readContainedLockJsonOrTextV1(join(dir, "package.json"), 1024 * 1024);
+    if (pkgRaw === null) continue;
     try {
-      const parsed = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { name?: unknown; version?: unknown; license?: unknown };
+      const parsed = JSON.parse(pkgRaw) as { name?: unknown; version?: unknown; license?: unknown };
       const name = typeof parsed.name === "string" ? parsed.name : basename(dir);
       const version = typeof parsed.version === "string" ? parsed.version : "0.0.0";
       const license = typeof parsed.license === "string" ? parsed.license : "UNKNOWN";
