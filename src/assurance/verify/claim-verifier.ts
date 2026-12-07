@@ -861,7 +861,7 @@ export async function verifyClaimsV1(
               id,
               "browser_verified",
               "UNRELATED_JOURNEY_EVIDENCE",
-              `Browser evidence does not contain passing journey '${predicate.journey_id}'.`,
+              `Browser evidence does not contain passing journey '${sanitizeAssuranceTextV1(predicate.journey_id, canonicalRoot)}'.`,
             ),
           );
           continue;
@@ -899,7 +899,7 @@ export async function verifyClaimsV1(
               id,
               "desktop_app_launched",
               "UNRELATED_COMMAND_EVIDENCE",
-              `Runtime evidence command '${cmdText}' does not match expected '${predicate.command}'.`,
+              `Runtime evidence command '${sanitizeAssuranceTextV1(cmdText, canonicalRoot)}' does not match expected '${sanitizeAssuranceTextV1(predicate.command, canonicalRoot)}'.`,
             ),
           );
           continue;
@@ -953,7 +953,7 @@ export async function verifyClaimsV1(
               id,
               "api_endpoint_verified",
               "ENDPOINT_NOT_PROBED",
-              `Runtime evidence does not record a matching passing probe for ${predicate.endpoint}.`,
+              `Runtime evidence does not record a matching passing probe for ${sanitizeAssuranceTextV1(predicate.endpoint, canonicalRoot)}.`,
             ),
       );
       continue;
@@ -1013,31 +1013,56 @@ export async function verifyClaimsV1(
         continue;
       }
       const currentSec = bound[0]!;
-      if (storeTampered || statusById.get(currentSec.evidence_id) !== "CONTENT_INTEGRITY_VERIFIED") {
+      const untrustedSec = bound.find((m) => statusById.get(m.evidence_id) !== "CONTENT_INTEGRITY_VERIFIED");
+      if (untrustedSec !== undefined || storeTampered) {
+        const flagged = untrustedSec ?? currentSec;
         results.push(
           incompletePredicate(
             id,
             "security_vulnerability_fixed",
             "TAMPERED_EVIDENCE",
-            `Security evidence ${currentSec.evidence_id} failed integrity verification.`,
+            `Security evidence ${flagged.evidence_id} failed integrity verification.`,
           ),
         );
         continue;
       }
-      const hasMatchingFinding = (payload: unknown): boolean => {
-        const list = isPlainRecord(payload) && Array.isArray(payload.findings) ? payload.findings.filter(isPlainRecord) : [];
-        return list.some(
-          (f) => f.rule_id === predicate.rule_id && (predicate.path === undefined || f.path === predicate.path),
-        );
+      const readSecurityFindings = (manifest: EvidenceManifestV1): readonly Record<string, unknown>[] | null => {
+        const payload = readVerifiedCasJson(canonicalRoot, manifest, readCas);
+        if (!isPlainRecord(payload) || !Array.isArray(payload.findings)) return null;
+        return payload.findings.filter(isPlainRecord);
       };
-      if (hasMatchingFinding(readVerifiedCasJson(canonicalRoot, currentSec, readCas))) {
+      const matchesRule = (list: readonly Record<string, unknown>[]): boolean =>
+        list.some((f) => f.rule_id === predicate.rule_id && (predicate.path === undefined || f.path === predicate.path));
+      const safeRuleId = sanitizeAssuranceTextV1(predicate.rule_id, canonicalRoot);
+      const presentIn: string[] = [];
+      let invalidSecId: string | null = null;
+      for (const m of bound) {
+        const list = readSecurityFindings(m);
+        if (list === null) {
+          invalidSecId = m.evidence_id;
+        } else if (matchesRule(list)) {
+          presentIn.push(m.evidence_id);
+        }
+      }
+      if (presentIn.length > 0) {
         results.push(
           refutedPredicate(
             id,
             "security_vulnerability_fixed",
             "VULNERABILITY_STILL_PRESENT",
-            `Security evidence ${currentSec.evidence_id} still reports ${predicate.rule_id}.`,
-            [currentSec.evidence_id],
+            `Security evidence ${presentIn[0]!} still reports ${safeRuleId}.`,
+            presentIn,
+          ),
+        );
+        continue;
+      }
+      if (invalidSecId !== null) {
+        results.push(
+          incompletePredicate(
+            id,
+            "security_vulnerability_fixed",
+            "INVALID_SECURITY_PAYLOAD",
+            `Security evidence ${invalidSecId} lacks a valid findings array.`,
           ),
         );
         continue;
@@ -1065,13 +1090,14 @@ export async function verifyClaimsV1(
         );
         continue;
       }
-      if (!hasMatchingFinding(readVerifiedCasJson(canonicalRoot, baseline, readCas))) {
+      const baselineFindings = readSecurityFindings(baseline);
+      if (baselineFindings === null || !matchesRule(baselineFindings)) {
         results.push(
           incompletePredicate(
             id,
             "security_vulnerability_fixed",
             "BASELINE_EVIDENCE_INVALID",
-            `Baseline ${baseline.evidence_id} did not report ${predicate.rule_id}.`,
+            `Baseline ${baseline.evidence_id} did not report ${safeRuleId}.`,
           ),
         );
         continue;
@@ -1081,7 +1107,7 @@ export async function verifyClaimsV1(
         kind: "security_vulnerability_fixed",
         status: "VERIFIED",
         reason_code: "DETERMINISTIC_RULE_FINDING_RESOLVED",
-        detail: `${predicate.rule_id} present in ${baseline.evidence_id} is resolved in ${currentSec.evidence_id}.`,
+        detail: `${safeRuleId} present in ${baseline.evidence_id} is resolved in ${currentSec.evidence_id}.`,
         supporting_evidence_refs: [baseline.evidence_id, currentSec.evidence_id],
         contradicting_evidence_refs: [],
       });
@@ -1105,7 +1131,7 @@ export async function verifyClaimsV1(
             id,
             "feature_implemented",
             "FEATURE_PATH_MISSING",
-            `Claimed implementation path(s) missing on disk or diff: ${missingPaths.join(", ")}.`,
+            `Claimed implementation path(s) missing on disk or diff: ${missingPaths.map((p) => sanitizeAssuranceTextV1(p, canonicalRoot)).join(", ")}.`,
             [gitRef],
           ),
         );
@@ -1143,9 +1169,16 @@ export async function verifyClaimsV1(
       if (typeof predicate.artifact_path !== "string") {
         throw new Error(`${predicate.kind} predicate requires artifact_path.`);
       }
+      if (
+        predicate.kind === "artifact_matches_manifest" &&
+        predicate.expected_sha256 === undefined &&
+        predicate.evidence_id === undefined
+      ) {
+        throw new Error("artifact_matches_manifest predicate requires expected_sha256 or evidence_id.");
+      }
       const artCheck = validateContainedClaimPathV1(canonicalRoot, predicate.artifact_path, `${predicate.kind} artifact_path`, true);
       if (artCheck.kind === "error") {
-        results.push(refutedPredicate(id, predicate.kind, "ARTIFACT_MISSING", artCheck.message, [gitRef]));
+        results.push(refutedPredicate(id, predicate.kind, "ARTIFACT_MISSING", sanitizeAssuranceTextV1(artCheck.message, canonicalRoot), [gitRef]));
         continue;
       }
       const fileRead = readBoundedRegularFileV1(artCheck.realAbs, MAX_VERIFY_ARTIFACT_BYTES);
@@ -1160,7 +1193,7 @@ export async function verifyClaimsV1(
             id,
             predicate.kind,
             "ARTIFACT_DIGEST_MISMATCH",
-            `Live SHA-256 ${liveSha} contradicts expected ${predicate.expected_sha256}.`,
+            `Live SHA-256 ${liveSha} contradicts expected ${sanitizeAssuranceTextV1(predicate.expected_sha256, canonicalRoot)}.`,
             [gitRef],
           ),
         );
@@ -1311,6 +1344,17 @@ export async function verifyClaimsV1(
             "regression_resolved",
             "BASELINE_SAME_SOURCE_STATE",
             `Baseline failure ${baseline.evidence_id} belongs to the current source state.`,
+          ),
+        );
+        continue;
+      }
+      if (predicate.domain === undefined && !(REGRESSION_DOMAINS as readonly string[]).includes(baseline.kind)) {
+        results.push(
+          incompletePredicate(
+            id,
+            "regression_resolved",
+            "INVALID_BASELINE_DOMAIN",
+            `Baseline evidence ${baseline.evidence_id} kind '${baseline.kind}' is not a deterministic regression domain.`,
           ),
         );
         continue;

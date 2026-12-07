@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -156,6 +156,7 @@ describe("claim-verifier extended predicates and bindings", () => {
       { version: 1, claims: [{ kind: "security_vulnerability_fixed", rule_id: "" }] },
       { version: 1, claims: [{ kind: "feature_implemented", paths: [] }] },
       { version: 1, claims: [{ kind: "installer_verified" }] },
+      { version: 1, claims: [{ kind: "artifact_matches_manifest", artifact_path: "README.md" }] },
       { version: 1, claims: [{ kind: "regression_resolved", baseline_evidence_id: "../bad" }] },
     ];
     for (const m of invalidDirect) {
@@ -310,7 +311,8 @@ describe("claim-verifier extended predicates and bindings", () => {
     const s1 = composeSourceState(repo);
     const evSrc1 = toEvSource(s1);
 
-    // 1. Before recording anything -> NOT_VERIFIED paths
+    const secretLeak = ["Bearer ", "secret_", "A09Claim_987654"].join("");
+    // 1. Before recording anything -> NOT_VERIFIED & sanitized detail paths
     const emptyReport = await verifyClaimsV1(repo, "claims.json", {
       version: 1,
       claims: [
@@ -320,7 +322,7 @@ describe("claim-verifier extended predicates and bindings", () => {
         { id: "br-miss", kind: "browser_verified" },
         { id: "api-miss", kind: "api_endpoint_verified", endpoint: "/health" },
         { id: "desk-miss", kind: "desktop_app_launched", command: "ascout.exe" },
-        { id: "feat-miss-file", kind: "feature_implemented", paths: ["missing.ts"] },
+        { id: "feat-miss-file", kind: "feature_implemented", paths: [`missing-${secretLeak}\x1b[31m.ts`] },
         { id: "feat-miss-diff", kind: "feature_implemented", paths: ["README.md"], require_diff: true },
         { id: "feat-no-beh", kind: "feature_implemented", paths: ["README.md"] },
       ],
@@ -333,6 +335,8 @@ describe("claim-verifier extended predicates and bindings", () => {
     expect(emptyMap.get("api-miss")?.status).toBe("NOT_VERIFIED");
     expect(emptyMap.get("desk-miss")?.status).toBe("NOT_VERIFIED");
     expect(emptyMap.get("feat-miss-file")?.reason_code).toBe("FEATURE_PATH_MISSING");
+    expect(emptyMap.get("feat-miss-file")?.detail).not.toContain(secretLeak);
+    expect(emptyMap.get("feat-miss-file")?.detail).not.toContain("\x1b");
     expect(emptyMap.get("feat-miss-diff")?.reason_code).toBe("FEATURE_PATH_MISSING");
     expect(emptyMap.get("feat-no-beh")?.reason_code).toBe("BEHAVIORAL_EVIDENCE_REQUIRED");
 
@@ -574,7 +578,7 @@ describe("claim-verifier extended predicates and bindings", () => {
         { id: "base-nofind", kind: "security_vulnerability_fixed", rule_id: "SEC001", evidence_id: nowCleanSec.evidence_id, baseline_evidence_id: baseCleanSec.evidence_id },
         { id: "resolved-path", kind: "security_vulnerability_fixed", rule_id: "SEC001", path: "src/a.ts", evidence_id: nowCleanSec.evidence_id, baseline_evidence_id: baseSec.evidence_id },
         { id: "resolved-noarr", kind: "security_vulnerability_fixed", rule_id: "SEC001", evidence_id: nowNoArrSec.evidence_id, baseline_evidence_id: baseSec.evidence_id },
-        { id: "resolved-any", kind: "security_vulnerability_fixed", rule_id: "SEC001", baseline_evidence_id: baseSec.evidence_id },
+        { id: "resolved-nonmask", kind: "security_vulnerability_fixed", rule_id: "SEC001", baseline_evidence_id: baseSec.evidence_id },
       ],
     }, { readSourceState: () => s2 });
     const secMap = new Map(secReport.predicates.map((p) => [p.id, p]));
@@ -585,7 +589,55 @@ describe("claim-verifier extended predicates and bindings", () => {
     expect(secMap.get("base-nonsec")?.reason_code).toBe("BASELINE_EVIDENCE_INVALID");
     expect(secMap.get("base-nofind")?.reason_code).toBe("BASELINE_EVIDENCE_INVALID");
     expect(secMap.get("resolved-path")?.reason_code).toBe("DETERMINISTIC_RULE_FINDING_RESOLVED");
-    expect(secMap.get("resolved-any")?.status).toBe("VERIFIED");
+    expect(secMap.get("resolved-noarr")?.reason_code).toBe("INVALID_SECURITY_PAYLOAD");
+    expect(secMap.get("resolved-nonmask")?.reason_code).toBe("VULNERABILITY_STILL_PRESENT");
+    expect(secMap.get("resolved-nonmask")?.status).toBe("REFUTED");
+
+    // Advance commit -> clean security state proves resolved without explicit evidence_id + baseline without findings array fails closed
+    writeFileSync(join(repo, "src2.ts"), "export const fixed2 = 2;\n", "utf8");
+    git(repo, ["add", "src2.ts"]);
+    git(repo, ["commit", "-m", "clean scan state"]);
+    const s3 = composeSourceState(repo);
+    const evSrc3 = toEvSource(s3);
+    const clean3 = await recordEvidenceV1(repo, {
+      kind: "security",
+      verdict: "PASS",
+      exit_code: 0,
+      summary: "clean commit 3",
+      payload: { findings: [] },
+      source: evSrc3,
+    });
+    const clean3b = await recordEvidenceV1(repo, {
+      kind: "security",
+      verdict: "PASS",
+      exit_code: 0,
+      summary: "clean commit 3b",
+      payload: { findings: [] },
+      source: evSrc3,
+    });
+    const cleanReport = await verifyClaimsV1(repo, "claims.json", {
+      version: 1,
+      claims: [
+        { id: "base-noarr", kind: "security_vulnerability_fixed", rule_id: "SEC001", baseline_evidence_id: nowNoArrSec.evidence_id },
+        { id: "resolved-clean-any", kind: "security_vulnerability_fixed", rule_id: "SEC001", baseline_evidence_id: baseSec.evidence_id },
+      ],
+    }, { readSourceState: () => s3 });
+    expect(cleanReport.predicates[0]!.reason_code).toBe("BASELINE_EVIDENCE_INVALID");
+    expect(cleanReport.predicates[1]!.status).toBe("VERIFIED");
+
+    // Mutate manifest hash directly (hits untrustedSec !== undefined before storeTampered), then also add corrupt.json (hits storeTampered fallback)
+    const c3Path = join(repo, ".ascout", "evidence", `${clean3.evidence_id}.json`);
+    const c3Parsed = JSON.parse(readFileSync(c3Path, "utf8")) as { manifest_sha256: string };
+    writeFileSync(
+      c3Path,
+      JSON.stringify({ ...c3Parsed, manifest_sha256: c3Parsed.manifest_sha256 === "0".repeat(64) ? "f".repeat(64) : "0".repeat(64) }),
+      "utf8",
+    );
+    const directTamper = await verifyClaimsV1(repo, "claims.json", {
+      version: 1,
+      claims: [{ id: "tamp-direct", kind: "security_vulnerability_fixed", rule_id: "SEC001", evidence_id: clean3.evidence_id, baseline_evidence_id: baseSec.evidence_id }],
+    }, { readSourceState: () => s3 });
+    expect(directTamper.predicates[0]!.reason_code).toBe("TAMPERED_EVIDENCE");
 
     // Tampered store cases for security_vulnerability_fixed
     writeFileSync(join(repo, ".ascout", "evidence", "corrupt.json"), "{broken", "utf8");
@@ -593,9 +645,9 @@ describe("claim-verifier extended predicates and bindings", () => {
       version: 1,
       claims: [
         { id: "tamp-missing-id", kind: "security_vulnerability_fixed", rule_id: "SEC001", evidence_id: "ev-20260101-eeeeee" },
-        { id: "tamp-cur", kind: "security_vulnerability_fixed", rule_id: "SEC001", evidence_id: nowCleanSec.evidence_id, baseline_evidence_id: baseSec.evidence_id },
+        { id: "tamp-cur", kind: "security_vulnerability_fixed", rule_id: "SEC001", evidence_id: clean3b.evidence_id, baseline_evidence_id: baseSec.evidence_id },
       ],
-    }, { readSourceState: () => s2 });
+    }, { readSourceState: () => s3 });
     expect(tamperedSec.predicates[0]!.reason_code).toBe("EVIDENCE_STORE_TAMPERED");
     expect(tamperedSec.predicates[1]!.reason_code).toBe("TAMPERED_EVIDENCE");
   }, 60_000);
@@ -625,6 +677,14 @@ describe("claim-verifier extended predicates and bindings", () => {
       exit_code: 0,
       summary: "baseline pass",
       payload: { ok: true },
+      source: evSrc1,
+    });
+    const baseFailSec = await recordEvidenceV1(repo, {
+      kind: "security",
+      verdict: "FAIL",
+      exit_code: 1,
+      summary: "heuristic sec failure",
+      payload: { findings: [] },
       source: evSrc1,
     });
 
@@ -719,13 +779,15 @@ describe("claim-verifier extended predicates and bindings", () => {
     const regResolved = await verifyClaimsV1(repo, "claims.json", {
       version: 1,
       claims: [
+        { id: "reg-bad-domain", kind: "regression_resolved", baseline_evidence_id: baseFailSec.evidence_id },
         { id: "reg-fail-domain", kind: "regression_resolved", baseline_evidence_id: baseFailTest.evidence_id, domain: "check", evidence_id: curFailCheck.evidence_id },
         { id: "reg-pass-default", kind: "regression_resolved", baseline_evidence_id: baseFailTest.evidence_id, evidence_id: curPassTest.evidence_id },
       ],
     }, { readSourceState: () => s2 });
-    expect(regResolved.predicates[0]!.status).toBe("REFUTED");
-    expect(regResolved.predicates[1]!.status).toBe("VERIFIED");
-    expect(regResolved.predicates[1]!.supporting_evidence_refs).toEqual([baseFailTest.evidence_id, curPassTest.evidence_id]);
+    expect(regResolved.predicates[0]!.reason_code).toBe("INVALID_BASELINE_DOMAIN");
+    expect(regResolved.predicates[1]!.status).toBe("REFUTED");
+    expect(regResolved.predicates[2]!.status).toBe("VERIFIED");
+    expect(regResolved.predicates[2]!.supporting_evidence_refs).toEqual([baseFailTest.evidence_id, curPassTest.evidence_id]);
 
     // Tampered store cases for artifact_matches_manifest & regression_resolved
     writeFileSync(join(repo, ".ascout", "evidence", "corrupt.json"), "{tampered", "utf8");
