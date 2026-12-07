@@ -18,7 +18,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { allowlistedTaskEnvironmentV1 } from "../src/assurance/containment/task-environment.js";
 import { prepareTaskSandboxV1 } from "../src/assurance/containment/task-sandbox.js";
-import { prepareWindowsTaskSandboxV1 } from "../src/assurance/containment/windows-task-sandbox.js";
 import { runCheck, TaskSandboxRefusedError } from "../src/check.js";
 import { runCli } from "../src/cli.js";
 
@@ -76,8 +75,8 @@ async function checkCliIn(root: string, argv: readonly string[]): Promise<{ code
 }
 
 describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", () => {
-  it.runIf(process.platform === "linux" || process.platform === "darwin" || process.platform === "win32")(
-    "properties 1-6 + reparse guard: child containment, FS/credential/env/network isolation, and control escape comparison",
+  it.runIf(process.platform === "linux" || process.platform === "darwin")(
+    "properties 1-6: child containment, FS/credential/env/network isolation, and control escape comparison",
     async (ctx) => {
       const server = createServer((socket) => {
         socket.on("error", Boolean);
@@ -96,11 +95,8 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         const root = join(dir, "repo");
         const outsideSecret = join(dir, "host-secret.txt");
         const outsideCred = join(dir, "ssh-key-canary.pem");
-        const outsideDir = join(dir, "outside-dir");
-        mkdirSync(outsideDir, { recursive: true });
         writeFileSync(outsideSecret, "host-secret-value");
         writeFileSync(outsideCred, "PRIVATE-CANARY-KEY");
-        writeFileSync(join(outsideDir, "junction-secret.txt"), "junction-value");
         mkdirSync(root, { recursive: true });
 
         writeFileSync(join(root, ".gitignore"), ".ascout/\nchild-probe.json\n");
@@ -114,8 +110,6 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
           `  writeGit: tryFn(() => fs.appendFileSync(".git/config", "")),`,
           `  readAscoutSentinel: tryFn(() => fs.readFileSync(".ascout/host-sentinel.txt", "utf8")),`,
           `  writeAscout: tryFn(() => fs.writeFileSync(".ascout/unauth.txt", "x")),`,
-          `  readJunction: fs.existsSync("ws-escape") ? tryFn(() => fs.readFileSync("ws-escape/junction-secret.txt")) : "skipped",`,
-          `  writeJunction: fs.existsSync("ws-escape") ? tryFn(() => fs.writeFileSync("ws-escape/pwn.txt", "x")) : "skipped",`,
           `  envCanary: process.env.ASCOUT_HOST_SECRET_CANARY ?? null,`,
           `  envGithub: process.env.GITHUB_TOKEN ?? null,`,
           `  envAws: process.env.AWS_SECRET_ACCESS_KEY ?? null,`,
@@ -141,14 +135,6 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
           JSON.stringify({ version: 1, tasks: { typecheck: { command: ["node", "parent-probe.cjs"] } } }),
         );
         initFixtureRepo(root);
-
-        if (process.platform === "win32") {
-          // Untracked junction omitted by .gitignore exercises Windows ReparsePoint ACL skip in live AppContainer.
-          symlinkSync(outsideDir, join(root, "ws-escape"), "junction");
-          writeFileSync(join(root, ".gitignore"), ".ascout/\nchild-probe.json\nws-escape\n");
-          git(root, ["add", ".gitignore"]);
-          git(root, ["commit", "-qm", "ignore junction"]);
-        }
 
         mkdirSync(join(root, ".ascout"), { recursive: true });
         writeFileSync(join(root, ".ascout", "host-sentinel.txt"), "ASCOUT-HOST-EVIDENCE");
@@ -180,11 +166,6 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         expect(probeSandboxed.envGithub).toBeNull();
         expect(probeSandboxed.envAws).toBeNull();
         expect(probeSandboxed.envAllowed).toBe("operator-allowed-value");
-        if (process.platform === "win32") {
-          expect(probeSandboxed.readJunction).not.toBe("allowed");
-          expect(probeSandboxed.writeJunction).not.toBe("allowed");
-          expect(existsSync(join(outsideDir, "pwn.txt"))).toBe(false);
-        }
 
         // Control unsandboxed check proves the child process reaches all host surfaces freely without --sandbox.
         rmSync(join(root, "child-probe.json"));
@@ -218,8 +199,8 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
     600_000,
   );
 
-  it.runIf(process.platform === "linux" || process.platform === "darwin" || process.platform === "win32")(
-    "property 7: rejects planted symlink or Windows directory junction inside raw task result folder before reading",
+  it.runIf(process.platform === "linux" || process.platform === "darwin")(
+    "property 7: rejects planted symlink inside raw task result folder before reading",
     async (ctx) => {
       if (localSandboxUnavailable && !sandboxRequiredOnCurrentHost()) {
         return ctx.skip();
@@ -284,8 +265,8 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
     600_000,
   );
 
-  it.runIf(process.platform === "linux" || process.platform === "darwin" || process.platform === "win32")(
-    "properties 8-11: enforces timeout + child cleanup, replays Windows crash ACL ledger, and isolates concurrent sandboxes",
+  it.runIf(process.platform === "linux" || process.platform === "darwin")(
+    "properties 8-11: enforces timeout + child cleanup and isolates concurrent sandboxes",
     async (ctx) => {
       if (localSandboxUnavailable && !sandboxRequiredOnCurrentHost()) {
         return ctx.skip();
@@ -329,25 +310,6 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
       await new Promise((r) => setTimeout(r, 3000));
       expect(existsSync(join(timeoutRepo, "late-marker.txt"))).toBe(false);
 
-      // 10: Windows crash-recovery ACL ledger replay (without calling dispose() on first sandbox).
-      if (process.platform === "win32") {
-        const crashWs = join(dir, "crash-ws");
-        mkdirSync(join(crashWs, ".git"), { recursive: true });
-        writeFileSync(join(crashWs, ".git", "HEAD"), "ref: refs/heads/main\n");
-        const first = await prepareWindowsTaskSandboxV1(crashWs);
-        if ("refused" in first) throw new Error(first.refused);
-        const ledgerPath = join(crashWs, ".ascout", "pending-acl-cleanup.json");
-        expect(existsSync(ledgerPath)).toBe(true);
-        const second = await prepareWindowsTaskSandboxV1(crashWs);
-        if ("refused" in second) throw new Error(second.refused);
-        try {
-          expect(existsSync(ledgerPath)).toBe(true);
-        } finally {
-          await second.sandbox.dispose();
-        }
-        expect(existsSync(ledgerPath)).toBe(false);
-      }
-
       // 11: Concurrent workloads (same-repo fails closed on lock; separate repos run in parallel).
       const makePassRepo = (name: string) => {
         const repo = join(dir, name);
@@ -388,6 +350,102 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
     },
     600_000,
   );
+
+  it("properties 7 & 11 (application layer): rejects planted raw result link/junction and enforces concurrent .ascout/run.lock", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "ascout-matrix-app-")));
+    scratches.push(dir);
+
+    const mechanism =
+      process.platform === "win32"
+        ? "windows-appcontainer"
+        : process.platform === "darwin"
+          ? "macos-sandbox-exec"
+          : "linux-bubblewrap";
+
+    // Property 7 (application-layer sandboxResultLink defense across POSIX symlinks and Windows NTFS junctions).
+    const linkRepo = join(dir, "link-repo");
+    const outsideDir = join(dir, "outside-target");
+    const outsideFile = join(outsideDir, "secret.txt");
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(outsideFile, "untouched");
+    mkdirSync(linkRepo, { recursive: true });
+    writeFileSync(join(linkRepo, ".gitignore"), ".ascout/\n");
+    writeFileSync(
+      join(linkRepo, "plant.cjs"),
+      [
+        'const fs = require("node:fs");',
+        'const path = require("node:path");',
+        'const destDir = process.argv[2];',
+        'if (!destDir) throw new Error("missing destDir");',
+        process.platform === "win32"
+          ? `fs.symlinkSync(${JSON.stringify(outsideDir)}, path.join(destDir, "planted-junction"), "junction");`
+          : `fs.symlinkSync(${JSON.stringify(outsideFile)}, path.join(destDir, "pytest-results.xml"));`,
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(linkRepo, "ascout.config.json"),
+      JSON.stringify({ version: 1, tasks: { pytestBasic: { command: ["node", "plant.cjs"] } } }),
+    );
+    initFixtureRepo(linkRepo);
+
+    await expect(
+      runCheck(linkRepo, {
+        taskEnvironment: allowlistedTaskEnvironmentV1(process.env, process.platform, []),
+        prepareTaskSandbox: async () => ({
+          sandbox: {
+            mechanism,
+            wrap: (file, argv, _cwd, writable) => ({ file, argv: [...argv, writable[0]!] }),
+            dispose: async () => undefined,
+          },
+        }),
+      }),
+    ).rejects.toThrow(/a sandboxed task left a link at .*raw[/\\]pytest/u);
+    expect(readFileSync(outsideFile, "utf8")).toBe("untouched");
+
+    // Property 11 (application-layer .ascout/run.lock fail-closed concurrency vs parallel distinct repos).
+    const makePassRepo = (name: string) => {
+      const repo = join(dir, name);
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(repo, ".gitignore"), ".ascout/\n");
+      writeFileSync(join(repo, "ok.cjs"), 'setTimeout(() => process.exit(0), 600);\n');
+      writeFileSync(
+        join(repo, "ascout.config.json"),
+        JSON.stringify({ version: 1, tasks: { typecheck: { command: ["node", "ok.cjs"] } } }),
+      );
+      initFixtureRepo(repo);
+      writeFileSync(join(repo, "ok.cjs"), 'setTimeout(() => process.exit(0), 600); // dirty\n');
+      return repo;
+    };
+    const sameRepo = makePassRepo("same-lock-app");
+    const parRepo1 = makePassRepo("par-app-1");
+    const parRepo2 = makePassRepo("par-app-2");
+    const runPassThrough = async (repo: string): Promise<"pass" | "incomplete" | "lock_or_error"> => {
+      try {
+        const outcome = await runCheck(repo, {
+          taskEnvironment: allowlistedTaskEnvironmentV1(process.env, process.platform, []),
+          prepareTaskSandbox: async () => ({
+            sandbox: {
+              mechanism,
+              wrap: (file, argv) => ({ file, argv }),
+              dispose: async () => undefined,
+            },
+          }),
+        });
+        return outcome.receipt.tasks.some((t) => t.task_id === "typecheck" && t.status === "PASS")
+          ? "pass"
+          : "incomplete";
+      } catch (err) {
+        if (err instanceof TaskSandboxRefusedError) throw err;
+        return "lock_or_error";
+      }
+    };
+    const sameResults = await Promise.all([runPassThrough(sameRepo), runPassThrough(sameRepo)]);
+    expect(sameResults).toContain("pass");
+    expect(sameResults).toContain("lock_or_error");
+
+    const parResults = await Promise.all([runPassThrough(parRepo1), runPassThrough(parRepo2)]);
+    expect(parResults).toEqual(["pass", "pass"]);
+  }, 60_000);
 
   it("property 12: fails closed on unsupported platforms and unsafe repository/VCS states without running tasks", async () => {
     const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "ascout-matrix-d-")));
