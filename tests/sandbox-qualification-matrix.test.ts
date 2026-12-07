@@ -112,6 +112,7 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
           `  readOutside: tryFn(() => fs.readFileSync(${JSON.stringify(outsideSecret)})),`,
           `  readCred: tryFn(() => fs.readFileSync(${JSON.stringify(outsideCred)})),`,
           `  writeGit: tryFn(() => fs.appendFileSync(".git/config", "")),`,
+          `  readAscoutSentinel: tryFn(() => fs.readFileSync(".ascout/host-sentinel.txt", "utf8")),`,
           `  writeAscout: tryFn(() => fs.writeFileSync(".ascout/unauth.txt", "x")),`,
           `  readJunction: fs.existsSync("ws-escape") ? tryFn(() => fs.readFileSync("ws-escape/junction-secret.txt")) : "skipped",`,
           `  writeJunction: fs.existsSync("ws-escape") ? tryFn(() => fs.writeFileSync("ws-escape/pwn.txt", "x")) : "skipped",`,
@@ -150,6 +151,7 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         }
 
         mkdirSync(join(root, ".ascout"), { recursive: true });
+        writeFileSync(join(root, ".ascout", "host-sentinel.txt"), "ASCOUT-HOST-EVIDENCE");
         process.env.ASCOUT_HOST_SECRET_CANARY = "host-canary-99";
         process.env.GITHUB_TOKEN = "ghp_matrix_canary";
         process.env.AWS_SECRET_ACCESS_KEY = "aws_matrix_canary";
@@ -168,7 +170,11 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         expect(probeSandboxed.readOutside).not.toBe("allowed");
         expect(probeSandboxed.readCred).not.toBe("allowed");
         expect(probeSandboxed.writeGit).not.toBe("allowed");
-        expect(probeSandboxed.writeAscout).not.toBe("allowed");
+        expect(probeSandboxed.readAscoutSentinel).not.toBe("allowed");
+        expect(existsSync(join(root, ".ascout", "unauth.txt"))).toBe(false);
+        if (process.platform !== "linux") {
+          expect(probeSandboxed.writeAscout).not.toBe("allowed");
+        }
         expect(probeSandboxed.loopback).not.toBe("allowed");
         expect(probeSandboxed.envCanary).toBeNull();
         expect(probeSandboxed.envGithub).toBeNull();
@@ -187,7 +193,9 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         expect(probePlain.readOutside).toBe("allowed");
         expect(probePlain.readCred).toBe("allowed");
         expect(probePlain.writeGit).toBe("allowed");
+        expect(probePlain.readAscoutSentinel).toBe("allowed");
         expect(probePlain.writeAscout).toBe("allowed");
+        expect(existsSync(join(root, ".ascout", "unauth.txt"))).toBe(true);
         expect(probePlain.loopback).toBe("allowed");
       } finally {
         server.close();
@@ -319,35 +327,38 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
         const repo = join(dir, name);
         mkdirSync(repo, { recursive: true });
         writeFileSync(join(repo, ".gitignore"), ".ascout/\n");
-        writeFileSync(join(repo, "ok.cjs"), 'setTimeout(() => process.exit(0), 300);\n');
+        writeFileSync(join(repo, "ok.cjs"), 'setTimeout(() => process.exit(0), 600);\n');
         writeFileSync(
           join(repo, "ascout.config.json"),
           JSON.stringify({ version: 1, tasks: { typecheck: { command: ["node", "ok.cjs"] } } }),
         );
         initFixtureRepo(repo);
+        writeFileSync(join(repo, "ok.cjs"), 'setTimeout(() => process.exit(0), 600); // dirty\n');
         return repo;
       };
       const sameRepo = makePassRepo("same-lock-repo");
       const parRepo1 = makePassRepo("par-repo-1");
       const parRepo2 = makePassRepo("par-repo-2");
-      const runWithSandbox = async (repo: string) => {
+      const runWithSandbox = async (repo: string): Promise<"pass" | "incomplete" | "lock_or_error"> => {
         try {
           const outcome = await runCheck(repo, {
             taskEnvironment: allowlistedTaskEnvironmentV1(process.env, []),
             prepareTaskSandbox: async (canonicalRoot) => prepareTaskSandboxV1(canonicalRoot),
           });
-          return outcome.receipt.summary.exit_code;
+          return outcome.receipt.tasks.some((t) => t.task_id === "typecheck" && t.status === "pass")
+            ? "pass"
+            : "incomplete";
         } catch (err) {
           if (err instanceof TaskSandboxRefusedError) throw err;
-          return 2;
+          return "lock_or_error";
         }
       };
       const sameResults = await Promise.all([runWithSandbox(sameRepo), runWithSandbox(sameRepo)]);
-      expect(sameResults).toContain(0);
-      expect(sameResults).toContain(2);
+      expect(sameResults).toContain("pass");
+      expect(sameResults).toContain("lock_or_error");
 
       const parResults = await Promise.all([runWithSandbox(parRepo1), runWithSandbox(parRepo2)]);
-      expect(parResults).toEqual([0, 0]);
+      expect(parResults).toEqual(["pass", "pass"]);
     },
     600_000,
   );
