@@ -1,0 +1,76 @@
+{
+  "schema_version": 2,
+  "platform": "win32",
+  "node_version": "v24.19.0",
+  "scope_note": "Deterministic local workload comparison on a seeded multi-language fixture (TypeScript, Python, Dockerfile, npm lockfile OSV, and agent claim manifest); compares distinct static, supply-chain, typecheck, and claim-verification capabilities rather than open-world equivalence.",
+  "tools": {
+    "ascout_security": {
+      "available": true,
+      "exit_code": 1,
+      "duration_ms": 19471,
+      "finding_count": 8,
+      "rule_ids": [
+        "SEC014",
+        "SEC005",
+        "SEC001",
+        "SEC015",
+        "SEC012",
+        "SEC022",
+        "SEC007"
+      ]
+    },
+    "ascout_review": {
+      "available": true,
+      "exit_code": 1,
+      "duration_ms": 24883,
+      "finding_count": 3,
+      "rule_ids": [
+        "REV002",
+        "REV010",
+        "REV004"
+      ]
+    },
+    "ascout_verify": {
+      "available": true,
+      "exit_code": 4,
+      "duration_ms": 22020,
+      "verdict": "PARTIALLY_VERIFIED",
+      "predicate_count": 2
+    },
+    "tsc": {
+      "tool": "tsc",
+      "available": true,
+      "status": "DIAGNOSTICS",
+      "exit_code": 2,
+      "duration_ms": 12619,
+      "type_error_count": 3
+    },
+    "npm_audit": {
+      "tool": "npm-audit",
+      "available": true,
+      "status": "parsed",
+      "exit_code": 0,
+      "duration_ms": 15231
+    },
+    "ocr": {
+      "tool": "ocr",
+      "available": true,
+      "status": "PREVIEW_OK",
+      "exit_code": 0,
+      "duration_ms": 5758,
+      "reviewable_count": 5
+    },
+    "gitleaks": {
+      "tool": "gitleaks",
+      "available": false,
+      "status": "unavailable"
+    },
+    "graft": {
+      "tool": "graft",
+      "available": true,
+      "version": "0.21.1",
+      "status": "AVAILABLE",
+      "duration_ms": 11972
+    }
+  }
+}
