@@ -1,4 +1,4 @@
-Last updated: 2026-12-02 Asia/Riyadh · Branch: main (via PR 11)
+Last updated: 2026-12-07 Asia/Riyadh · Branch: main (`0.4.0` release prep)
 
 ## Master Execution Program (Amendment A10)
 
@@ -17,7 +17,11 @@ On 2026-11-27, under the founder's written Master Execution Directive ("ASCOUT �
 | PR 8b (#804) | Ascout Runtime (`ascout runtime` contained execution, loopback HTTP probing, restart check) | **Merged** |
 | PR 9 (#805) | Ascout Verify (A10 Clause 3 claim verifier) & Ascout Release (scoreless residual-risk gate) | **Merged** |
 | PR 10 (#806) | Ascout Studio (`ascout serve` loopback UI/API) & read-only `ascout_evidence`/`ascout_release` MCP tools | **Merged** |
-| PR 11 (`feat/ascout-benchmark-qualification`) | Ascout Benchmark (`ascout benchmark` 5-track offline evaluation), Capability Acceptance Matrix, final docs | **Final qualification (PR 11)** |
+| PR 11 (#807, #808) | Ascout Benchmark (`ascout benchmark` 5-track offline evaluation), Capability Acceptance Matrix, CI timeout tuning | **Merged** |
+| Wave 1 (PR #809) | Self-assurance (`0` Ascout findings on Ascout itself), CAS store hardening, Windows `src/git.ts` ~2.03x–2.47x speedup, 3-repo baseline dogfooding | **Merged** |
+| Wave 2 (PR #810) | 12-property 3-OS sandbox matrix (`docs/SANDBOX_QUALIFICATION.md`), `SEC015–SEC020` / Rust rules, `REV009–REV012` / Rust stripping, 15-predicate `ascout verify`, 9-repo anonymized dogfooding, 8-tool MCP/CLI qualification | **Merged** |
+| Wave 3 (PR #811) | 61-case / 16-holdout `AscoutBench`, `benchmarks/compare-local-tools.mjs`, Studio `/api/findings` + artifact preview + `"review"` exec, `QUICKSTART.md` / `AGENT_INTEGRATION.md` / `DOGFOODING_QUALIFICATION.md` / `WINDOWS_PERFORMANCE.md` | **Merged** |
+| Wave 4 (`chore/release-0.4.0-prep`) | `.github/scripts/rc-qualify.mjs` v0.4 checks, `0.4.0` version bump (`"private": true` retained), regenerated benchmark results, `CHANGELOG.md` / `README.md` / `STATE.md` / `POST_RELEASE_ROADMAP.md` | **In Release Prep** |
 
 ## Where Ascout stands (v0.3.2 baseline)
 

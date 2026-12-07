@@ -11,7 +11,9 @@ Ascout's M1 goal is deliberately narrow: make changed-code verification harder t
 
 ## Status
 
-**Latest tagged GitHub release: [v0.3.2](https://github.com/TheHalfMoon/Ascout/releases/tag/v0.3.2) (2026-11-16); Amendment A10 PRs (PR 0–11) deliver all 13 local verification platform capabilities across `main` upon completion of the PR pipeline (see [STATE.md](STATE.md) and [`docs/CAPABILITY_ACCEPTANCE_MATRIX.md`](docs/CAPABILITY_ACCEPTANCE_MATRIX.md)).** Download a verified GitHub Release tarball or run directly from `main`; Ascout is **not** published to the npm registry, and `package.json` retains `private: true` (npm publication and release tagging remain founder-reserved). Supported targets are Windows x64, Linux x64, and macOS arm64 on Node.js 22 or 24 with Git installed. No hosted cloud service, telemetry, Ascout-operated PR bot, or paid plan is operated or required: core verification executes locally without mandatory AI inference or accounts.
+**Latest tagged GitHub release: [v0.3.2](https://github.com/TheHalfMoon/Ascout/releases/tag/v0.3.2) (2026-11-16); package version `0.4.0` (release-candidate preparation following Amendment A10 PRs #795–#811 — see [STATE.md](STATE.md) and [`docs/CAPABILITY_ACCEPTANCE_MATRIX.md`](docs/CAPABILITY_ACCEPTANCE_MATRIX.md)).** Download a verified source archive or run directly from `main`; Ascout is **not** published to the npm registry, `package.json` retains `private: true`, and release tagging/GitHub Release creation remain founder-reserved. Supported targets are Windows x64, Linux x64, and macOS arm64 on Node.js 22 or 24 with Git installed. No hosted cloud service, telemetry, Ascout-operated PR bot, or paid plan is operated or required: core verification executes locally without mandatory AI inference or accounts.
+
+> **New Adoption & Qualification Guides:** [`docs/QUICKSTART.md`](docs/QUICKSTART.md) · [`docs/AGENT_INTEGRATION.md`](docs/AGENT_INTEGRATION.md) · [`docs/SANDBOX_QUALIFICATION.md`](docs/SANDBOX_QUALIFICATION.md) · [`docs/DOGFOODING_QUALIFICATION.md`](docs/DOGFOODING_QUALIFICATION.md) · [`docs/WINDOWS_PERFORMANCE.md`](docs/WINDOWS_PERFORMANCE.md) · [`docs/POST_RELEASE_ROADMAP.md`](docs/POST_RELEASE_ROADMAP.md)
 
 Canonical T087 selected the repository package identity `@thehalfmoon/ascout` while preserving the executable name `ascout`. The scoped identity is a repository decision, not a claim that authenticated npm scope ownership or publication authority has been proven; any future publication requires separate authenticated npm scope/ownership evidence and separate release/publication authority.
 
@@ -126,7 +128,7 @@ ascout verify --claims <path> [--record] [--format json|terminal]
 ascout release [--require <domain>]... [--record] [--format json|terminal]
 ascout serve [--host 127.0.0.1] [--port <port>] [--allow-exec]
 ascout benchmark [--out <path>] [--record] [--format terminal|json|markdown]
-ascout evidence <list|show|verify|diff|export|prune|record> [options]
+ascout evidence <list|show|verify|diff|export|import|prune|recover|record> [options]
 ascout report [--id <id>] [--format terminal|json|markdown] [--out <path>]
 ascout mcp
 ascout --help | --version
@@ -134,28 +136,20 @@ ascout --help | --version
 
 `ascout --help` (also `-h` or `help`) prints this usage to stdout, and `ascout --version` prints the version; both exit `0`. Either only works as the sole argument.
 
-**Current command semantics:** `ascout check` executes supported local verification tasks and produces an evidence receipt from the repository root. `ascout review` runs the deterministic `REV001–REV008` analyzer across working-tree/staged changes, `--commit`, or `--base`/`--head`, and supports optional opt-in `--local-model`, `--remote-model`, or delegated `--export-task`/`--ingest`. `ascout test` runs `check` within profile wall-time budgets (`quick` 60s, `standard` 300s, `deep` 600s, `release` 1200s); `quick` and `standard` complete with `exit 0` when tasks pass, while `deep` executes extended diff-mutation and property/fuzz checks and `release` additionally executes contract and perf/recovery checks alongside `check` (exiting `4` when required capabilities remain incomplete). `ascout security` runs the deterministic `SEC001–SEC014` static audit (supporting `sarif` output) plus opt-in SHA-256-pinned Gitleaks (`ASCOUT_GITLEAKS_PATH`); clean static scans emit `INCOMPLETE` (`exit 4`, `clean_claimed: false`) rather than a false pass. `ascout test --plan` renders a plan labeled `NON_ASSURANCE_PLAN` and exits `0`; that is not a test result.
+**Current command semantics:** `ascout check [--sandbox]` executes supported local verification tasks (at T0 by default, or T1 OS containment with `--sandbox` on Linux `bwrap`, macOS `sandbox-exec`, and Windows AppContainer) and produces an evidence receipt under `.ascout/runs/` (`ascout evidence record --from-run latest` commits it into the CAS `.ascout/evidence/` ledger). `ascout review` runs the deterministic `REV001–REV012` multi-language analyzer (JS/TS, Python, Rust, Shell, JSON) across working-tree/staged changes, `--commit`, or `--base`/`--head`, and supports optional opt-in `--local-model`, `--remote-model`, or delegated `--export-task`/`--ingest`. `ascout test` runs `check` within profile wall-time budgets (`quick` 60s, `standard` 300s, `deep` 600s, `release` 1200s). `ascout security` runs the deterministic `SEC001–SEC020` static audit (JS/TS, Python, Rust, Workflows, Dockerfiles, MCP configs, `package.json`/`package-lock.json`/`Cargo.toml`/`requirements*.txt`, supporting `sarif` output) plus opt-in SHA-256-pinned Gitleaks (`ASCOUT_GITLEAKS_PATH`); clean static scans emit `INCOMPLETE` (`exit 4`, `clean_claimed: false`) rather than a false pass. `ascout verify --claims <path>` evaluates all 15 `CLAIM_PREDICATE_KINDS` against bound Git state and CAS manifests, `ascout release` aggregates scoreless domain readiness, `ascout serve` launches loopback-only Ascout Studio (`127.0.0.1`), and `ascout benchmark` runs the 61-case/16-holdout offline regression suite. `ascout test --plan` renders a plan labeled `NON_ASSURANCE_PLAN` and exits `0`; that is not a test result.
 
 **`check --clean-env`.** Every task runs with an allowlisted environment instead of inheriting yours. It keeps the search path, the home and temporary folders, the locale, and, on Windows, the system folders, and sets `CI=1`. Add `--pass-env NAME` for each variable your tests need, such as `--pass-env DATABASE_URL`. This keeps credentials and tokens away from tools that log, report or upload their environment. **It does not protect them from code that goes looking.** Ascout's own process still holds your environment, and a task running as you can read it from the operating system. Tasks can also read credential files in your home folder (such as `~/.npmrc` or `~/.aws/credentials`), write files, and reach the network with your full rights. So the containment tier stays **T0**, and Ascout is still only for code you trust. The option is per-invocation and is never read from repository configuration. `check`, `test` and `pr-evidence` accept it.
 
-**`check --sandbox` (Linux).** Every task runs inside a bubblewrap sandbox, with the allowlisted environment of `--clean-env`, and `--pass-env NAME` works the same way:
-- **Filesystem:** the repository is writable, but its `.git` is read-only, so a task can't plant hooks or configuration that later run on your machine. Ascout's own `.ascout` folder is hidden, apart from this run's result folders. If a task leaves a link in a result folder, Ascout stops the run with exit `2` before reading it. System folders and Node's entry points are read-only. `/tmp` and the home folder are fresh.
-- **Network:** its own empty network namespace, so no other host and none of your machine's loopback services. A Unix socket that a host process placed inside the repository can still be reached.
-- **Processes:** the task can't see your other processes, holds no capabilities, and no process it starts outlives it.
+**`check --sandbox` (Linux, macOS, Windows).** Every task runs inside the platform's native T1 OS sandbox wrapper—bubblewrap (`bwrap`) on Linux, `sandbox-exec` on macOS, and PowerShell AppContainer (`CheckTaskSandboxV1`) on Windows—with the allowlisted environment of `--clean-env` (`--pass-env NAME` works identically):
+- **Filesystem:** the repository is writable, while `.git` and `.ascout` (outside the active run directory) are protected/isolated according to the OS mechanism so tasks cannot plant hooks or forge evidence manifests. If a task leaves a symlink/reparse point in a result folder, Ascout fails closed with exit `2` before reading it.
+- **Network:** network access is denied/isolated (`--unshare-net` on Linux, `network: deny` on macOS, private/capability-restricted AppContainer on Windows).
+- **Processes & Fail-Closed Refusal:** `check --sandbox` exits `2` and executes nothing (never falling back silently to T0) if the OS sandbox cannot start or fails its self-test, on unsupported repository topologies (worktrees, submodules, `.git/hooks` symlinks, external Git includes), or on an unsupported OS.
 
-Bubblewrap must be installed at `/usr/bin/bwrap` or `/bin/bwrap`, and unprivileged user namespaces must be allowed. `check --sandbox` exits `2` and runs nothing in any of these cases; it never falls back to running tasks outside the sandbox:
-- the sandbox can't start, or its self-test (run in the exact task configuration) fails;
-- the repository is a worktree, has submodules, or has a `.git/hooks` link or Git configuration includes, any of which could reach into the writable tree;
-- you are on another OS.
-
-Limits:
-- **Tier:** a sandboxed Linux run reports containment tier T1, internally qualified under Amendment A09: five independent AI security reviews, the last on the merged tree, left no unresolved Critical or High finding, and the remaining Medium and Low findings are the limits listed here (PR #789). That is not an external certification or a human audit. Runs without `--sandbox` stay T0, and Ascout still supports only repositories you trust.
-- **Repository files:** they stay writable, and you may later run them yourself.
-- **Resources:** there is no memory or CPU limit beyond Ascout's timeouts.
-- **System calls:** there is no seccomp filter, so a task shares your session keyring.
-- **System files:** `/usr` and `/etc` stay readable.
-- **Timeouts:** after a task is stopped on timeout, the result-folder link check can race the sandbox's teardown; a stopped task's results are never read.
-- **Receipt:** it records the task's own command, not the sandbox.
+Limits (see [`docs/SANDBOX_QUALIFICATION.md`](docs/SANDBOX_QUALIFICATION.md) for the full 12-property matrix across all three OSes):
+- **Tier:** sandboxed runs report containment tier T1, internally qualified under Amendment A09 across all three OSes; this is not external certification or human audit. Runs without `--sandbox` stay T0, and Ascout still supports only repositories you trust.
+- **OS-specific boundaries:** system libraries stay readable; Linux allows Unix sockets in bound paths; macOS `sandbox-exec` shares the host PID namespace; Windows AppContainer runs inside host-controlled `.ascout/` paths and blocks nested reparse-point creation inside the container.
+- **Resources & timeouts:** enforced via process-tree/job teardown on timeouts (`check`/`test`); timed-out task results are never accepted.
+- **Receipt:** records the task's own command alongside containment tier metadata.
 
 When running directly from a source checkout rather than an installed release asset, substitute `node /path/to/Ascout/dist/cli.js` for `ascout` in the examples below.
 
