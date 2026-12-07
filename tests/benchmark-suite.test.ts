@@ -88,25 +88,45 @@ describe("ascout benchmark CLI parser and metric aggregation", () => {
     }
   });
 
-  it("computes precision, recall, FINDINGS, and SOURCE_DRIFT deterministically", () => {
+  it("computes precision, recall, fpr, fnr, holdouts, FINDINGS, and SOURCE_DRIFT deterministically", () => {
     const emptyPos = computeBenchmarkTrackMetricsV1(
       "review",
       [{ expectedPositive: false, actualPositive: false }],
       12,
     );
-    expect(emptyPos).toMatchObject({ precision: 1, recall: 1, fp: 0, fn: 0, status: "PASS" });
+    expect(emptyPos).toMatchObject({
+      precision: 1,
+      recall: 1,
+      fpr: 0,
+      fnr: 0,
+      fp: 0,
+      fn: 0,
+      holdout_total: 0,
+      holdout_passed: 0,
+      status: "PASS",
+    });
 
     const fnOnly = computeBenchmarkTrackMetricsV1(
       "review",
-      [{ expectedPositive: true, actualPositive: false }],
+      [{ expectedPositive: true, actualPositive: false, holdout: true }],
       4,
     );
-    expect(fnOnly).toMatchObject({ fp: 0, fn: 1, precision: 1, recall: 0, status: "FAIL" });
+    expect(fnOnly).toMatchObject({
+      fp: 0,
+      fn: 1,
+      precision: 1,
+      recall: 0,
+      fpr: 0,
+      fnr: 1,
+      holdout_total: 1,
+      holdout_passed: 0,
+      status: "FAIL",
+    });
 
     const failing = computeBenchmarkTrackMetricsV1(
       "security",
       [
-        { expectedPositive: true, actualPositive: true },
+        { expectedPositive: true, actualPositive: true, holdout: true },
         { expectedPositive: false, actualPositive: true },
         { expectedPositive: true, actualPositive: false },
       ],
@@ -119,11 +139,16 @@ describe("ascout benchmark CLI parser and metric aggregation", () => {
       tn: 0,
       precision: 0.5,
       recall: 0.5,
+      fpr: 1,
+      fnr: 0.5,
+      holdout_total: 1,
+      holdout_passed: 1,
       status: "FAIL",
     });
 
     const driftedReport = assembleBenchmarkReportV1([emptyPos], "h:d", true, 5);
     expect(driftedReport).toMatchObject({ outcome: "SOURCE_DRIFT", exit_code: 3, source_drifted: true });
+    expect(driftedReport.resource_usage.platform).toBe(process.platform);
 
     const regressionReport = assembleBenchmarkReportV1([emptyPos, failing], "h:d", false, 20);
     expect(regressionReport).toMatchObject({
@@ -135,19 +160,31 @@ describe("ascout benchmark CLI parser and metric aggregation", () => {
 });
 
 describe("ascout benchmark 5-track suite and CLI integration", () => {
-  it("runs all 5 offline tracks with precision=1, recall=1, supports --record, and detects source drift", async () => {
+  it("runs all 5 offline tracks (>=45 cases + holdouts) with precision=1, recall=1, supports --record, and detects source drift", async () => {
     const repo = makeGitRepo();
     const report = await runBenchmarkSuiteV1(repo, { record: true });
 
     expect(report.outcome).toBe("COMPLETE");
     expect(report.exit_code).toBe(0);
     expect(report.evidence_id).toBeTruthy();
+    expect(report.resource_usage.peak_rss_mb).toBeGreaterThan(0);
+    expect(report.resource_usage.node_version).toBe(process.version);
     expect(report.tracks).toHaveLength(5);
+    let totalCases = 0;
+    let totalHoldouts = 0;
     for (const track of report.tracks) {
       expect(track.status).toBe("PASS");
       expect(track.precision).toBe(1);
       expect(track.recall).toBe(1);
+      expect(track.fpr).toBe(0);
+      expect(track.fnr).toBe(0);
+      expect(track.holdout_total).toBeGreaterThan(0);
+      expect(track.holdout_passed).toBe(track.holdout_total);
+      totalCases += track.cases_total;
+      totalHoldouts += track.holdout_total;
     }
+    expect(totalCases).toBeGreaterThanOrEqual(45);
+    expect(totalHoldouts).toBeGreaterThanOrEqual(12);
 
     const listed = listEvidenceManifestsV1(repo);
     expect(listed.manifests).toHaveLength(1);

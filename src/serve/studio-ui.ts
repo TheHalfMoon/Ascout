@@ -112,14 +112,53 @@ body {
   margin-top: 10px;
 }
 
-input[type="password"], input[type="text"] {
+input[type="password"], input[type="text"], select {
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 8px 12px;
   font-family: var(--font-mono);
-  min-width: 300px;
+  min-width: 180px;
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.kpi-tile {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.kpi-value {
+  font-family: var(--font-mono);
+  font-size: 1.15rem;
+  font-weight: 700;
+}
+
+.filter-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.artifact-preview {
+  margin-top: 12px;
+  display: grid;
+  gap: 10px;
+}
+
+.artifact-preview img {
+  max-width: 100%;
+  border-radius: 6px;
+  border: 1px solid var(--border);
 }
 
 button {
@@ -272,18 +311,33 @@ export const STUDIO_JS = `(() => {
   }
 
   async function loadDashboard() {
-    const [overview, evidence, release] = await Promise.all([
+    const [overview, evidence, release, findingsData] = await Promise.all([
       apiGet("/api/overview"),
       apiGet("/api/evidence"),
       apiGet("/api/release"),
+      apiGet("/api/findings"),
     ]);
     renderHeaderBadges(true);
 
     const sections = [];
 
-    // 1. Overview card
+    // 1. Overview card + KPI strip
     const overviewCard = el("section", "card");
     overviewCard.appendChild(el("h2", null, "Repository & Release Overview"));
+    const kpiStrip = el("div", "kpi-strip");
+    for (const tile of [
+      { label: "Evidence Items", val: String(overview.evidence_count) },
+      { label: "Latest Findings", val: String(findingsData.counts.total) },
+      { label: "CAS Integrity", val: overview.integrity_status },
+      { label: "Release Verdict", val: release.verdict },
+    ]) {
+      const box = el("div", "kpi-tile");
+      box.appendChild(el("div", "muted", tile.label));
+      box.appendChild(el("div", "kpi-value", tile.val));
+      kpiStrip.appendChild(box);
+    }
+    overviewCard.appendChild(kpiStrip);
+
     const grid = el("div", "grid-2");
     const sourceCol = el("div");
     sourceCol.appendChild(el("div", "muted", "HEAD SHA"));
@@ -299,6 +353,89 @@ export const STUDIO_JS = `(() => {
     grid.appendChild(gateCol);
     overviewCard.appendChild(grid);
     sections.push(overviewCard);
+
+    // 1b. Filterable Security & Review Findings card
+    const findingsCard = el("section", "card");
+    findingsCard.id = "findings-card";
+    findingsCard.appendChild(
+      el(
+        "h2",
+        null,
+        "Security & Review Findings (" + findingsData.counts.total + ")",
+      ),
+    );
+    const filterRow = el("div", "filter-row");
+    const sevSelect = el("select");
+    sevSelect.id = "findings-severity-filter";
+    sevSelect.setAttribute("aria-label", "Filter findings by severity");
+    for (const opt of ["all", "critical", "high", "medium", "low"]) {
+      const o = el("option", null, "Severity: " + opt);
+      o.value = opt;
+      sevSelect.appendChild(o);
+    }
+    const kindSelect = el("select");
+    kindSelect.id = "findings-kind-filter";
+    kindSelect.setAttribute("aria-label", "Filter findings by kind");
+    for (const opt of ["all", "security", "review"]) {
+      const o = el("option", null, "Kind: " + opt);
+      o.value = opt;
+      kindSelect.appendChild(o);
+    }
+    const searchInput = el("input");
+    searchInput.id = "findings-search-input";
+    searchInput.type = "text";
+    searchInput.placeholder = "Filter by rule, path, or message";
+    searchInput.setAttribute("aria-label", "Search findings");
+    filterRow.appendChild(sevSelect);
+    filterRow.appendChild(kindSelect);
+    filterRow.appendChild(searchInput);
+    findingsCard.appendChild(filterRow);
+
+    const findingsContainer = el("div");
+    findingsContainer.id = "findings-table-container";
+    const renderFindingsTable = () => {
+      const sevVal = sevSelect.value;
+      const kindVal = kindSelect.value;
+      const q = searchInput.value.trim().toLowerCase();
+      const filtered = findingsData.findings.filter((f) => {
+        if (sevVal !== "all" && f.bucket !== sevVal) return false;
+        if (kindVal !== "all" && f.source_kind !== kindVal) return false;
+        if (q !== "" && !(f.rule_id + " " + f.path + " " + f.message).toLowerCase().includes(q)) return false;
+        return true;
+      });
+      if (filtered.length === 0) {
+        findingsContainer.replaceChildren(el("p", "muted", "No findings match the current filter."));
+        return;
+      }
+      const fTable = el("table", "table");
+      const fHead = el("thead");
+      const fHeadRow = el("tr");
+      for (const h of ["Kind", "Severity", "Rule", "Location", "Message"]) {
+        fHeadRow.appendChild(el("th", null, h));
+      }
+      fHead.appendChild(fHeadRow);
+      const fBody = el("tbody");
+      for (const f of filtered) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", f.source_kind));
+        const sTd = el("td");
+        sTd.appendChild(el("span", "badge " + (f.bucket === "critical" || f.bucket === "high" ? "fail" : "warn"), f.severity));
+        tr.appendChild(sTd);
+        tr.appendChild(el("td", "mono", f.rule_id));
+        tr.appendChild(el("td", "mono", f.path + (f.line !== null ? ":" + f.line : "")));
+        tr.appendChild(el("td", null, f.message));
+        fBody.appendChild(tr);
+      }
+      fTable.appendChild(fHead);
+      fTable.appendChild(fBody);
+      findingsContainer.replaceChildren(fTable);
+    };
+    sevSelect.addEventListener("change", renderFindingsTable);
+    kindSelect.addEventListener("change", renderFindingsTable);
+    searchInput.addEventListener("input", renderFindingsTable);
+    renderFindingsTable();
+    findingsCard.appendChild(findingsContainer);
+    sections.push(findingsCard);
 
     // 2. Domains breakdown
     const domainCard = el("section", "card");
@@ -351,6 +488,8 @@ export const STUDIO_JS = `(() => {
 
     const detailBox = el("pre", "detail-box", "Select an evidence item below to inspect its verified manifest and CAS payload.");
     detailBox.id = "evidence-detail-box";
+    const artifactBox = el("div", "artifact-preview");
+    artifactBox.id = "evidence-artifact-preview";
 
     if (evidence.manifests.length === 0) {
       evCard.appendChild(el("p", "muted", "No evidence manifests recorded in .ascout/evidence yet."));
@@ -379,8 +518,24 @@ export const STUDIO_JS = `(() => {
           try {
             const detail = await apiGet("/api/evidence/" + encodeURIComponent(m.evidence_id));
             detailBox.textContent = JSON.stringify(detail, null, 2);
+            const previews = [];
+            const arts = Array.isArray(detail.manifest && detail.manifest.artifacts) ? detail.manifest.artifacts : [];
+            for (const art of arts) {
+              const baseMime = String(art.media_type || "").split(";")[0].trim().toLowerCase();
+              const item = el("div", "kpi-tile");
+              item.appendChild(el("div", "mono", art.role + " (" + art.media_type + ", " + art.byte_length + " bytes)"));
+              if (baseMime === "image/png") {
+                const img = el("img");
+                img.alt = "Artifact preview: " + art.role;
+                img.src = "/api/evidence/" + encodeURIComponent(m.evidence_id) + "/artifact/" + encodeURIComponent(art.sha256);
+                item.appendChild(img);
+              }
+              previews.push(item);
+            }
+            artifactBox.replaceChildren(...previews);
           } catch (e) {
             detailBox.textContent = e instanceof Error ? e.message : String(e);
+            artifactBox.replaceChildren();
           }
         });
         actTd.appendChild(inspectBtn);
@@ -392,6 +547,7 @@ export const STUDIO_JS = `(() => {
       evCard.appendChild(evTable);
     }
     evCard.appendChild(detailBox);
+    evCard.appendChild(artifactBox);
     sections.push(evCard);
 
     // 4. Controlled Execution Triggers
@@ -410,7 +566,7 @@ export const STUDIO_JS = `(() => {
     const execOut = el("pre", "detail-box", "No action triggered in this view.");
     execOut.id = "exec-result-box";
 
-    for (const action of ["security", "release", "check"]) {
+    for (const action of ["security", "review", "release", "check"]) {
       const btn = el("button", "primary", "Run " + action);
       btn.type = "button";
       btn.id = "exec-btn-" + action;

@@ -29,7 +29,11 @@ import {
   runServeCommandV1,
   ServeCliUsageError,
 } from "../src/serve/cli-command.js";
-import { startServeHttpServerV1, type ServeServerHandleV1 } from "../src/serve/server.js";
+import {
+  extractStudioFindingsV1,
+  startServeHttpServerV1,
+  type ServeServerHandleV1,
+} from "../src/serve/server.js";
 import {
   STUDIO_CSP_HEADER_VALUE,
   STUDIO_CSS,
@@ -430,6 +434,37 @@ describe("ascout serve HTTP security & API contract", () => {
       const relRes = await fetch(`${handle.origin}/api/release`, { headers: authHeaders });
       expect(relRes.status).toBe(200);
 
+      // Empty /api/findings returns 0 counts cleanly
+      const emptyFindings = await fetch(`${handle.origin}/api/findings`, { headers: authHeaders });
+      expect(emptyFindings.status).toBe(200);
+      expect(await emptyFindings.json()).toMatchObject({
+        findings: [],
+        counts: { total: 0, security: 0, review: 0, critical: 0, high: 0, medium: 0, low: 0 },
+        security_evidence_id: null,
+        review_evidence_id: null,
+        skipped_tampered_ids: [],
+      });
+
+      // Artifact route validation & error gates (400/404/422)
+      expect(
+        (await fetch(`${handle.origin}/api/evidence/%ZZ/artifact/${"a".repeat(64)}`, { headers: authHeaders })).status,
+      ).toBe(400);
+      expect(
+        (await fetch(`${handle.origin}/api/evidence/${rec.evidence_id}/artifact/%ZZ`, { headers: authHeaders })).status,
+      ).toBe(400);
+      expect(
+        (await fetch(`${handle.origin}/api/evidence/${rec.evidence_id}/artifact/not-sha256`, { headers: authHeaders })).status,
+      ).toBe(400);
+      expect(
+        (await fetch(`${handle.origin}/api/evidence/ev-does-not-exist/artifact/${"a".repeat(64)}`, { headers: authHeaders })).status,
+      ).toBe(404);
+      expect(
+        (await fetch(`${handle.origin}/api/evidence/${badManifestId}/artifact/${"a".repeat(64)}`, { headers: authHeaders })).status,
+      ).toBe(422);
+      expect(
+        (await fetch(`${handle.origin}/api/evidence/${rec.evidence_id}/artifact/${"b".repeat(64)}`, { headers: authHeaders })).status,
+      ).toBe(404);
+
       expect(
         (await fetch(`${handle.origin}/api/evidence/%ZZ`, { headers: authHeaders })).status,
       ).toBe(400);
@@ -573,6 +608,14 @@ describe("ascout serve HTTP security & API contract", () => {
       });
       expect(secRes.status).toBe(200);
       expect((await secRes.json()).action).toBe("security");
+
+      const revRes = await fetch(`${handle.origin}/api/exec`, {
+        method: "POST",
+        headers: postHeaders,
+        body: JSON.stringify({ action: "review" }),
+      });
+      expect(revRes.status).toBe(200);
+      expect((await revRes.json()).action).toBe("review");
 
       const relRes = await fetch(`${handle.origin}/api/exec`, {
         method: "POST",
@@ -850,10 +893,234 @@ describe("ascout serve HTTP security & API contract", () => {
       });
       expect(secFail.status).toBe(500);
       expect((await secFail.json()).code).toBe("EXEC_FAILED");
+
+      const revFail = await fetch(`${secFailHandle.origin}/api/exec`, {
+        method: "POST",
+        headers: { Cookie: ck, "Content-Type": "application/json", "X-Ascout-Csrf": csrf_token },
+        body: JSON.stringify({ action: "review" }),
+      });
+      expect(revFail.status).toBe(500);
+      expect((await revFail.json()).code).toBe("EXEC_FAILED");
     } finally {
       await secFailHandle.close();
     }
   }, 240_000);
+
+  it("serves sanitized /api/findings across security+review and enforces artifact MIME allowlist and integrity checks", async () => {
+    const repo = makeGitRepo("ascout-serve-findings-art-");
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const secRec = await recordEvidenceV1(repo, {
+      kind: "security",
+      verdict: "FINDINGS",
+      exit_code: 1,
+      summary: "security findings seeded",
+      payload: {
+        findings: [
+          {
+            rule_id: "SEC008",
+            severity: "critical",
+            path: `${repo}/src/a.ts`,
+            start_line: 10,
+            message: `Found in ${repo}`,
+          },
+          {
+            rule_id: "SEC001",
+            severity: "high",
+            path: "src/b.ts",
+            start_line: 4,
+            message: "Dynamic exec",
+          },
+          {
+            rule_id: "SEC007",
+            severity: "medium",
+            path: "src/c.ts",
+            start_line: 9,
+            message: "Weak md5",
+          },
+        ],
+      },
+      created_at: "2026-01-01T00:00:01.000Z",
+    });
+    const revRec = await recordEvidenceV1(repo, {
+      kind: "review",
+      verdict: "FINDINGS",
+      exit_code: 1,
+      summary: "review findings seeded",
+      payload: {
+        findings: [
+          "ignored-non-object",
+          {
+            rule_id: "REV002",
+            severity: "error",
+            path: "src/r.ts",
+            line: 7,
+            message: "error bucket maps to high",
+          },
+          {
+            rule_id: "REV008",
+            severity: "unknown-sev",
+            path: "src/l.ts",
+            message: "no line maps to null",
+          },
+          {},
+        ],
+      },
+      artifacts: [
+        { role: "screenshot", media_type: "image/png", content: pngBytes },
+        { role: "report", media_type: "application/json", content: '{"ok":true}\n' },
+        { role: "unsafe_html", media_type: "text/html", content: "<script>alert(1)</script>" },
+        { role: "unsafe_svg", media_type: "image/svg+xml", content: "<svg onload=alert(1)/>" },
+      ],
+      created_at: "2026-01-01T00:00:02.000Z",
+    });
+
+    const handle = await startServeHttpServerV1({ root: repo, allowExec: false, port: 0, gitleaksPath: null });
+    try {
+      const pRes = await fetch(`${handle.origin}/api/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: handle.auth.pairingCode }),
+      });
+      const ck = (pRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const h = { Cookie: ck };
+
+      const fRes = await fetch(`${handle.origin}/api/findings`, { headers: h });
+      expect(fRes.status).toBe(200);
+      const fBody = (await fRes.json()) as {
+        findings: Array<{ source_kind: string; rule_id: string; bucket: string; path: string; line: number | null; message: string }>;
+        counts: { total: number; security: number; review: number; critical: number; high: number; medium: number; low: number };
+        security_evidence_id: string;
+        review_evidence_id: string;
+        skipped_tampered_ids: string[];
+      };
+      expect(fBody.security_evidence_id).toBe(secRec.evidence_id);
+      expect(fBody.review_evidence_id).toBe(revRec.evidence_id);
+      expect(fBody.skipped_tampered_ids).toEqual([]);
+      expect(fBody.counts).toEqual({
+        total: 6,
+        security: 3,
+        review: 3,
+        critical: 1,
+        high: 2,
+        medium: 1,
+        low: 2,
+      });
+      expect(fBody.findings[0]!.path).not.toContain(repo);
+      expect(fBody.findings[0]!.message).not.toContain(repo);
+      expect(fBody.findings.find((f) => f.rule_id === "UNKNOWN")?.line).toBeNull();
+
+      // Safe MIME allowlist serving for PNG, JSON->text/plain, and active HTML/SVG->attachment octet-stream
+      const pngArt = revRec.artifacts.find((a) => a.role === "screenshot")!;
+      const pngRes = await fetch(`${handle.origin}/api/evidence/${revRec.evidence_id}/artifact/${pngArt.sha256}`, { headers: h });
+      expect(pngRes.status).toBe(200);
+      expect(pngRes.headers.get("content-type")).toBe("image/png");
+      expect(pngRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(Buffer.from(await pngRes.arrayBuffer())).toEqual(pngBytes);
+
+      const jsonArt = revRec.artifacts.find((a) => a.role === "report")!;
+      const jsonArtRes = await fetch(`${handle.origin}/api/evidence/${revRec.evidence_id}/artifact/${jsonArt.sha256}`, { headers: h });
+      expect(jsonArtRes.status).toBe(200);
+      expect(jsonArtRes.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+
+      const htmlArt = revRec.artifacts.find((a) => a.role === "unsafe_html")!;
+      const htmlArtRes = await fetch(`${handle.origin}/api/evidence/${revRec.evidence_id}/artifact/${htmlArt.sha256}`, { headers: h });
+      expect(htmlArtRes.status).toBe(200);
+      expect(htmlArtRes.headers.get("content-type")).toBe("application/octet-stream");
+      expect(htmlArtRes.headers.get("content-disposition")).toContain(`attachment; filename="${htmlArt.sha256}.bin"`);
+
+      // Tamper payload CAS -> artifact route fails closed with 422 even when artifact CAS is intact,
+      // and /api/findings skips tampered manifest safely
+      const secPayPath = join(repo, ".ascout", "objects", "sha256", secRec.payload_sha256.slice(0, 2), secRec.payload_sha256);
+      writeFileSync(secPayPath, "not-json-at-all", "utf8");
+      const tamperedFindings = await fetch(`${handle.origin}/api/findings`, { headers: h });
+      expect(tamperedFindings.status).toBe(200);
+      expect((await tamperedFindings.json()).skipped_tampered_ids).toEqual([secRec.evidence_id]);
+
+      const revPayPath = join(repo, ".ascout", "objects", "sha256", revRec.payload_sha256.slice(0, 2), revRec.payload_sha256);
+      writeFileSync(revPayPath, Buffer.from("corrupted-payload", "utf8"));
+      const revArtAfterPayloadTamper = await fetch(`${handle.origin}/api/evidence/${revRec.evidence_id}/artifact/${pngArt.sha256}`, { headers: h });
+      expect(revArtAfterPayloadTamper.status).toBe(422);
+      expect((await revArtAfterPayloadTamper.json()).code).toBe("EVIDENCE_TAMPERED");
+
+      // Tamper artifact CAS directly -> hits !casObj.ok 422 branch
+      const artPath = join(repo, ".ascout", "objects", "sha256", pngArt.sha256.slice(0, 2), pngArt.sha256);
+      writeFileSync(artPath, Buffer.from("bad-art", "utf8"));
+      const revArtDirectTamper = await fetch(`${handle.origin}/api/evidence/${revRec.evidence_id}/artifact/${pngArt.sha256}`, { headers: h });
+      expect(revArtDirectTamper.status).toBe(422);
+      expect((await revArtDirectTamper.json()).code).toBe("EVIDENCE_TAMPERED");
+    } finally {
+      await handle.close();
+    }
+
+    // Artifact byte cap (413 RESPONSE_TOO_LARGE) and malformed/missing-findings extractStudioFindingsV1 guards
+    const capArtRepo = makeGitRepo("ascout-serve-art-cap-");
+    const recBigArt = await recordEvidenceV1(capArtRepo, {
+      kind: "review",
+      verdict: "FINDINGS",
+      exit_code: 1,
+      summary: "missing findings array payload",
+      payload: { not_findings: true },
+      artifacts: [{ role: "log", media_type: "text/plain", content: "x".repeat(1024) }],
+    });
+    const capArtHandle = await startServeHttpServerV1({
+      root: capArtRepo,
+      allowExec: false,
+      port: 0,
+      gitleaksPath: null,
+      maxResponseBytes: 512,
+    });
+    try {
+      const pRes = await fetch(`${capArtHandle.origin}/api/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: capArtHandle.auth.pairingCode }),
+      });
+      const ck = (pRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const artRes = await fetch(
+        `${capArtHandle.origin}/api/evidence/${recBigArt.evidence_id}/artifact/${recBigArt.artifacts[0]!.sha256}`,
+        { headers: { Cookie: ck } },
+      );
+      expect(artRes.status).toBe(413);
+      expect((await artRes.json()).code).toBe("RESPONSE_TOO_LARGE");
+
+      const noArrFindings = await fetch(`${capArtHandle.origin}/api/findings`, { headers: { Cookie: ck } });
+      expect(noArrFindings.status).toBe(200);
+      expect((await noArrFindings.json()).counts.total).toBe(0);
+    } finally {
+      await capArtHandle.close();
+    }
+
+    // Exercise extractStudioFindingsV1 missing CAS & non-JSON CAS guards directly
+    const edgeRepo = makeGitRepo("ascout-serve-findings-edge-");
+    const validRec = await recordEvidenceV1(edgeRepo, {
+      kind: "security",
+      verdict: "PASS",
+      exit_code: 0,
+      summary: "edge findings",
+      payload: { findings: [] },
+    });
+    const outEdge: unknown[] = [];
+    extractStudioFindingsV1(
+      edgeRepo,
+      { ...validRec, kind: "security", payload_sha256: "0".repeat(64) },
+      outEdge as never[],
+    );
+    expect(outEdge).toEqual([]);
+    const nonJsonBuf = Buffer.from("{bad-json", "utf8");
+    const nonJsonDigest = sha256HexV1(nonJsonBuf);
+    const nonJsonShard = join(edgeRepo, ".ascout", "objects", "sha256", nonJsonDigest.slice(0, 2));
+    mkdirSync(nonJsonShard, { recursive: true });
+    writeFileSync(join(nonJsonShard, nonJsonDigest), nonJsonBuf);
+    extractStudioFindingsV1(
+      edgeRepo,
+      { ...validRec, kind: "security", payload_sha256: nonJsonDigest },
+      outEdge as never[],
+    );
+    expect(outEdge).toEqual([]);
+  }, 60_000);
 });
 
 describe("ascout serve CLI command, signal handling, and live Chromium Studio E2E", () => {
@@ -961,12 +1228,17 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
     ensureChromiumInstalled();
     const { chromium } = await import("playwright");
     const repo = makeGitRepo("ascout-serve-pw-");
+    const pngArtBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
     await recordEvidenceV1(repo, {
       kind: "check",
       verdict: "PASS",
       exit_code: 0,
       summary: "seeded studio check",
       payload: { seeded: true },
+      artifacts: [{ role: "screenshot", media_type: "image/png", content: pngArtBytes }],
     });
 
     const stderrLines: string[] = [];
@@ -1011,11 +1283,16 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
               const disc = await page.textContent("#evidence-integrity-disclosure");
               expect(disc).toContain("local_content_hash_only");
 
-              // Inspect seeded evidence manifest + CAS payload
+              // Inspect seeded evidence manifest + CAS payload + PNG artifact preview
               await page.getByRole("button", { name: "Inspect" }).first().click();
               await page.waitForFunction(() =>
                 (document.getElementById("evidence-detail-box")?.textContent ?? "").includes("seeded"),
               );
+              await page.waitForSelector("#evidence-artifact-preview img");
+              expect(await page.locator("#findings-card").count()).toBe(1);
+              await page.selectOption("#findings-severity-filter", "high");
+              await page.selectOption("#findings-kind-filter", "security");
+              await page.fill("#findings-search-input", "SEC001");
 
               // Execute release action through CSRF-protected POST /api/exec
               await page.click("#exec-btn-release");
@@ -1060,9 +1337,10 @@ describe("ascout serve CLI command, signal handling, and live Chromium Studio E2
 
               expect(await page.textContent("#evidence-integrity-disclosure")).toContain("local_content_hash_only");
               expect(await page.textContent("#evidence-corrupt-warning")).toContain("corrupt.json");
-              for (const id of ["#exec-btn-security", "#exec-btn-release", "#exec-btn-check"]) {
+              for (const id of ["#exec-btn-security", "#exec-btn-review", "#exec-btn-release", "#exec-btn-check"]) {
                 expect(await page.isDisabled(id)).toBe(true);
               }
+              expect(await page.locator("#findings-card").count()).toBe(1);
               await page.getByRole("button", { name: "Inspect" }).first().click();
               await page.waitForFunction(() =>
                 (document.getElementById("evidence-detail-box")?.textContent ?? "").includes("xss"),
