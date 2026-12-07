@@ -1,10 +1,13 @@
+import { readBoundedRegularFileV1, writeAtomicSafeRegularFileV1 } from "./cas-store.js";
 import { escapeTerminalText } from "../terminal-text.js";
 import {
+  attestEvidenceV1,
   diffEvidenceV1,
   exportEvidenceBundleV1,
   importEvidenceBundleV1,
   listEvidenceManifestsV1,
   lookupEvidenceManifestV1,
+  migrateEvidenceStoreV1,
   pruneEvidenceV1,
   recordCheckRunAsEvidenceV1,
   recoverEvidenceStoreV1,
@@ -31,7 +34,16 @@ export type EvidenceSubcommandV1 =
   | { readonly action: "import"; readonly bundlePath: string; readonly json: boolean }
   | { readonly action: "prune"; readonly keepLast: number; readonly dryRun: boolean; readonly json: boolean }
   | { readonly action: "recover"; readonly dryRun: boolean; readonly json: boolean }
-  | { readonly action: "record"; readonly fromRun: string; readonly json: boolean };
+  | { readonly action: "record"; readonly fromRun: string; readonly json: boolean }
+  | {
+      readonly action: "attest";
+      readonly id: string;
+      readonly envelope: "dsse" | "sigstore-bundle";
+      readonly keyPath?: string;
+      readonly outPath?: string;
+      readonly json: boolean;
+    }
+  | { readonly action: "migrate"; readonly apply: boolean; readonly json: boolean };
 
 export interface ReportCommandOptionsV1 {
   readonly evidenceId?: string;
@@ -54,7 +66,7 @@ function parseJsonFormatFlag(args: readonly string[], index: number): boolean {
 export function parseEvidenceSubcommandArgsV1(args: readonly string[]): EvidenceSubcommandV1 {
   const [sub, ...rest] = args;
   if (sub === undefined) {
-    throw new Error("ascout evidence requires a subcommand: list | show | verify | diff | export | import | prune | recover | record.");
+    throw new Error("ascout evidence requires a subcommand: list | show | verify | diff | export | import | prune | recover | record | attest | migrate.");
   }
 
   let json = false;
@@ -64,8 +76,11 @@ export function parseEvidenceSubcommandArgsV1(args: readonly string[]): Evidence
   let outPath: string | undefined;
   let keepLast: number | undefined;
   let dryRun = false;
+  let apply = false;
   let allFlag = false;
   let fromRun: string | undefined;
+  let envelope: "dsse" | "sigstore-bundle" = "dsse";
+  let keyPath: string | undefined;
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]!;
@@ -92,11 +107,34 @@ export function parseEvidenceSubcommandArgsV1(args: readonly string[]): Evidence
       continue;
     }
     if (token === "--out") {
-      if (sub !== "export") throw new Error("--out is valid only with ascout evidence export.");
+      if (sub !== "export" && sub !== "attest") throw new Error("--out is valid only with ascout evidence export or attest.");
       const value = rest[i + 1];
       if (value === undefined || value.trim() === "") throw new Error("--out requires a file path.");
       outPath = value;
       i += 1;
+      continue;
+    }
+    if (token === "--envelope") {
+      if (sub !== "attest") throw new Error("--envelope is valid only with ascout evidence attest.");
+      const value = rest[i + 1];
+      if (value !== "dsse" && value !== "sigstore-bundle") {
+        throw new Error("--envelope requires one of: dsse|sigstore-bundle.");
+      }
+      envelope = value;
+      i += 1;
+      continue;
+    }
+    if (token === "--key") {
+      if (sub !== "attest") throw new Error("--key is valid only with ascout evidence attest.");
+      const value = rest[i + 1];
+      if (value === undefined || value.trim() === "") throw new Error("--key requires a private PEM file path.");
+      keyPath = value;
+      i += 1;
+      continue;
+    }
+    if (token === "--apply") {
+      if (sub !== "migrate") throw new Error("--apply is valid only with ascout evidence migrate.");
+      apply = true;
       continue;
     }
     if (token === "--keep") {
@@ -182,6 +220,23 @@ export function parseEvidenceSubcommandArgsV1(args: readonly string[]): Evidence
   if (sub === "record") {
     if (positionals.length > 0) throw new Error("ascout evidence record takes no positional arguments.");
     return { action: "record", fromRun: fromRun ?? "latest", json };
+  }
+  if (sub === "attest") {
+    if (positionals.length > 1) throw new Error("ascout evidence attest accepts at most one evidence id.");
+    const id = positionals[0] ?? "latest";
+    if (id.toLowerCase() === "all") throw new Error("ascout evidence attest requires a single evidence id or 'latest'.");
+    return {
+      action: "attest",
+      id,
+      envelope,
+      ...(keyPath === undefined ? {} : { keyPath }),
+      ...(outPath === undefined ? {} : { outPath }),
+      json,
+    };
+  }
+  if (sub === "migrate") {
+    if (positionals.length > 0) throw new Error("ascout evidence migrate takes no positional arguments.");
+    return { action: "migrate", apply, json };
   }
   throw new Error(`Unknown ascout evidence subcommand: ${sub}`);
 }
@@ -370,6 +425,45 @@ export async function runEvidenceCommandV1(
       );
     }
     return recovered.verification_status === "TAMPERED" || recovered.unsafe_temp_entries.length > 0 ? 1 : 0;
+  }
+
+  if (subcommand.action === "attest") {
+    let privateKeyPem: string | undefined;
+    if (subcommand.keyPath !== undefined) {
+      const readKey = readBoundedRegularFileV1(subcommand.keyPath, 64 * 1024);
+      if (readKey.kind !== "ok") {
+        throw new Error(`Unable to read private key file (${readKey.kind}): ${subcommand.keyPath}`);
+      }
+      privateKeyPem = readKey.bytes.toString("utf8");
+    }
+    const result = await attestEvidenceV1(repoRoot, subcommand.id, {
+      format: subcommand.envelope,
+      ...(privateKeyPem === undefined ? {} : { privateKeyPem }),
+      storeInCas: true,
+    });
+    if (subcommand.outPath !== undefined) {
+      writeAtomicSafeRegularFileV1(subcommand.outPath, `${JSON.stringify(result.attestation, null, 2)}\n`);
+    }
+    if (subcommand.json) {
+      io.writeStdout(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      io.writeStderr(
+        `attested ${escapeTerminalText(result.evidence_id)} format=${result.format} trust_tier=${result.trust_tier} key_id=${result.key_id} attestation_sha256=${result.attestation_sha256}\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (subcommand.action === "migrate") {
+    const report = await migrateEvidenceStoreV1(repoRoot, { dryRun: !subcommand.apply });
+    if (subcommand.json) {
+      io.writeStdout(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      io.writeStderr(
+        `evidence migrate (dry_run=${report.dry_run}): checked=${report.checked} current=${report.current} needs_migration=${report.needs_migration} corrupt=${report.corrupt.length}\n`,
+      );
+    }
+    return report.corrupt.length > 0 ? 1 : 0;
   }
 
   const recorded = await recordCheckRunAsEvidenceV1(repoRoot, subcommand.fromRun);

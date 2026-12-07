@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { lstatSync, readdirSync, unlinkSync } from "node:fs";
+import { createPublicKey, createPrivateKey, randomBytes } from "node:crypto";
+import { lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import {
@@ -26,6 +26,24 @@ import {
   sha256HexV1,
   writeAtomicSafeRegularFileV1,
 } from "./cas-store.js";
+
+import {
+  ASCOUT_EVIDENCE_PREDICATE_TYPE_V1,
+  buildInTotoEvidenceStatementV1,
+  buildSlsaProvenanceStatementV1,
+  DSSE_PAYLOAD_TYPE_IN_TOTO,
+  generateEd25519KeyPairV1,
+  keyIdForPublicKeyPemV1,
+  SIGSTORE_BUNDLE_MEDIA_TYPE_V03,
+  signDsseEnvelopeV1,
+  verifyDsseEnvelopeV1,
+  verifySigstoreBundleV03V1,
+  wrapSigstoreBundleV03V1,
+  type DsseEnvelopeV1,
+  type EvidenceTrustTierV1,
+  type SigstoreBundleV03V1,
+  type TrustedVerificationKeyV1,
+} from "./provenance.js";
 
 export const EVIDENCE_KINDS = [
   "check",
@@ -70,6 +88,11 @@ export interface EvidenceManifestBodyV1 {
   readonly payload_sha256: string;
   readonly artifacts: readonly EvidenceArtifactRefV1[];
   readonly integrity_scope: "local_content_hash_only";
+  readonly nonce?: string;
+  readonly session_id?: string;
+  readonly seq?: number;
+  readonly worktree_path_hash?: string;
+  readonly attestation_sha256?: string;
 }
 
 export interface EvidenceManifestV1 extends EvidenceManifestBodyV1 {
@@ -95,6 +118,10 @@ export interface RecordEvidenceInputV1 {
   readonly evidence_id?: string;
   readonly secrets?: readonly string[];
   readonly skipLock?: boolean;
+  readonly nonce?: string;
+  readonly session_id?: string;
+  readonly seq?: number;
+  readonly worktree_path_hash?: string;
 }
 
 export interface EvidenceListResultV1 {
@@ -182,6 +209,47 @@ export interface EvidenceImportReportV1 {
   readonly already_present: boolean;
 }
 
+export interface AttestEvidenceOptionsV1 {
+  readonly privateKeyPem?: string;
+  readonly keyTrustTier?: Exclude<EvidenceTrustTierV1, "UNSIGNED">;
+  readonly format?: "dsse" | "sigstore-bundle";
+  readonly statementKind?: "evidence" | "slsa";
+  readonly buildCommand?: readonly string[];
+  readonly nonce?: string;
+  readonly builderId?: string;
+  readonly storeInCas?: boolean;
+}
+
+export interface AttestEvidenceResultV1 {
+  readonly evidence_id: string;
+  readonly manifest_sha256: string;
+  readonly format: "dsse" | "sigstore-bundle";
+  readonly trust_tier: Exclude<EvidenceTrustTierV1, "UNSIGNED">;
+  readonly key_id: string;
+  readonly public_key_pem: string;
+  readonly attestation_sha256: string;
+  readonly attestation: DsseEnvelopeV1 | SigstoreBundleV03V1;
+}
+
+export interface VerifyAttestationResultV1 {
+  readonly verified: boolean;
+  readonly evidence_id: string;
+  readonly manifest_status: EvidenceVerifyReportV1["status"];
+  readonly trust_tier: EvidenceTrustTierV1;
+  readonly matched_key_id: string | null;
+  readonly reason_code: string;
+  readonly issues: readonly string[];
+}
+
+export interface EvidenceMigrationReportV1 {
+  readonly checked: number;
+  readonly current: number;
+  readonly needs_migration: number;
+  readonly corrupt: readonly string[];
+  readonly dry_run: boolean;
+  readonly removed_temp_files: readonly string[];
+}
+
 const MANIFEST_MAX_BYTES = 2 * 1024 * 1024;
 const BUNDLE_MAX_BYTES = 32 * 1024 * 1024;
 const RECEIPT_MAX_BYTES = 8 * 1024 * 1024;
@@ -193,7 +261,7 @@ const EVIDENCE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,79}$/u;
 const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 const RESERVED_EVIDENCE_IDS = new Set(["all", "latest"]);
 
-const MANIFEST_KEYS = [
+const REQUIRED_MANIFEST_KEYS = [
   "artifacts",
   "ascout_version",
   "created_at",
@@ -208,7 +276,14 @@ const MANIFEST_KEYS = [
   "source",
   "summary",
   "verdict",
-].join(",");
+] as const;
+const OPTIONAL_MANIFEST_KEYS = new Set([
+  "attestation_sha256",
+  "nonce",
+  "seq",
+  "session_id",
+  "worktree_path_hash",
+]);
 const SOURCE_KEYS = ["detached", "dirty", "head_sha", "worktree_tree_digest"].join(",");
 const ARTIFACT_KEYS = ["byte_length", "media_type", "redacted", "role", "sha256"].join(",");
 const BUNDLE_KEYS = [
@@ -273,6 +348,19 @@ export function captureEvidenceSourceIdentityV1(repoRoot: string): EvidenceSourc
   }
 }
 
+function hasAllowedManifestKeys(record: Record<string, unknown>): boolean {
+  const keys = new Set(Object.keys(record));
+  for (const required of REQUIRED_MANIFEST_KEYS) {
+    if (!keys.has(required)) return false;
+  }
+  for (const key of keys) {
+    if (!(REQUIRED_MANIFEST_KEYS as readonly string[]).includes(key) && !OPTIONAL_MANIFEST_KEYS.has(key)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function parseEvidenceManifestV1(raw: string): EvidenceManifestV1 | null {
   let parsed: unknown;
   try {
@@ -280,7 +368,7 @@ export function parseEvidenceManifestV1(raw: string): EvidenceManifestV1 | null 
   } catch {
     return null;
   }
-  if (!isObjectRecord(parsed) || !hasExactKeys(parsed, MANIFEST_KEYS)) return null;
+  if (!isObjectRecord(parsed) || !hasAllowedManifestKeys(parsed)) return null;
   if (
     parsed.schema_version !== 1 ||
     typeof parsed.evidence_id !== "string" ||
@@ -327,6 +415,15 @@ export function parseEvidenceManifestV1(raw: string): EvidenceManifestV1 | null 
       return null;
     }
   }
+  if (
+    (parsed.nonce !== undefined && (typeof parsed.nonce !== "string" || parsed.nonce.trim().length === 0 || parsed.nonce.length > 128)) ||
+    (parsed.session_id !== undefined && (typeof parsed.session_id !== "string" || parsed.session_id.trim().length === 0 || parsed.session_id.length > 128)) ||
+    (parsed.seq !== undefined && (typeof parsed.seq !== "number" || !Number.isSafeInteger(parsed.seq) || parsed.seq < 0)) ||
+    (parsed.worktree_path_hash !== undefined && (typeof parsed.worktree_path_hash !== "string" || !isValidSha256HexV1(parsed.worktree_path_hash))) ||
+    (parsed.attestation_sha256 !== undefined && (typeof parsed.attestation_sha256 !== "string" || !isValidSha256HexV1(parsed.attestation_sha256)))
+  ) {
+    return null;
+  }
   return parsed as unknown as EvidenceManifestV1;
 }
 
@@ -345,6 +442,11 @@ export function manifestBodyOfV1(manifest: EvidenceManifestV1): EvidenceManifest
     payload_sha256: manifest.payload_sha256,
     artifacts: manifest.artifacts,
     integrity_scope: manifest.integrity_scope,
+    ...(manifest.nonce === undefined ? {} : { nonce: manifest.nonce }),
+    ...(manifest.session_id === undefined ? {} : { session_id: manifest.session_id }),
+    ...(manifest.seq === undefined ? {} : { seq: manifest.seq }),
+    ...(manifest.worktree_path_hash === undefined ? {} : { worktree_path_hash: manifest.worktree_path_hash }),
+    ...(manifest.attestation_sha256 === undefined ? {} : { attestation_sha256: manifest.attestation_sha256 }),
   };
 }
 
@@ -555,6 +657,10 @@ export async function recordEvidenceV1(
       payload_sha256: storedPayload.sha256,
       artifacts: artifactRefs,
       integrity_scope: "local_content_hash_only",
+      ...(input.nonce === undefined ? {} : { nonce: input.nonce }),
+      ...(input.session_id === undefined ? {} : { session_id: input.session_id }),
+      ...(input.seq === undefined ? {} : { seq: input.seq }),
+      ...(input.worktree_path_hash === undefined ? {} : { worktree_path_hash: input.worktree_path_hash }),
     };
     const manifestSha = canonicalAssuranceSha256V1(body);
     const manifest: EvidenceManifestV1 = { ...body, manifest_sha256: manifestSha };
@@ -1222,4 +1328,167 @@ export async function recordCheckRunAsEvidenceV1(
     },
     ...(options.skipLock === true ? { skipLock: true } : {}),
   });
+}
+
+/** Signs a verified evidence manifest into an in-toto DSSE v1.0 envelope or Sigstore v0.3 bundle. */
+export async function attestEvidenceV1(
+  repoRoot: string,
+  idOrLatest: string,
+  options: AttestEvidenceOptionsV1 = {},
+): Promise<AttestEvidenceResultV1> {
+  if (idOrLatest.trim().toLowerCase() === "all") {
+    throw new Error("attestEvidenceV1 requires a single evidence id or 'latest'.");
+  }
+  const root = resolve(repoRoot);
+  const verified = verifyEvidenceV1(root, idOrLatest);
+  const item = verified.items[0];
+  if (verified.status !== "CONTENT_INTEGRITY_VERIFIED" || item === undefined) {
+    throw new Error(`Refusing to attest unverified evidence (${verified.status}): ${item!.issues.join("; ")}`);
+  }
+  const manifest = readEvidenceManifestV1(root, item.evidence_id)!;
+  const ephemeral = options.privateKeyPem === undefined ? generateEd25519KeyPairV1() : null;
+  const privKey = options.privateKeyPem ?? ephemeral!.privateKeyPem;
+  const pubPem =
+    ephemeral !== null
+      ? ephemeral.publicKeyPem
+      : createPublicKey(createPrivateKey(privKey)).export({ type: "spki", format: "pem" }).toString("utf8");
+  const keyId = ephemeral !== null ? ephemeral.keyId : keyIdForPublicKeyPemV1(pubPem);
+  const trustTier: Exclude<EvidenceTrustTierV1, "UNSIGNED"> =
+    ephemeral !== null ? "INTEGRITY_ONLY_EPHEMERAL_KEY" : (options.keyTrustTier ?? "LOCAL_PINNED_KEY");
+
+  const statement =
+    options.statementKind === "slsa"
+      ? buildSlsaProvenanceStatementV1(manifest, {
+          buildType: `https://ascout.dev/verification/${manifest.kind}/v1`,
+          ...(options.buildCommand === undefined ? {} : { command: options.buildCommand }),
+          ...(options.builderId === undefined ? {} : { builderId: options.builderId }),
+        })
+      : buildInTotoEvidenceStatementV1(manifest, {
+          worktreePathHash: manifest.worktree_path_hash ?? sha256HexV1(realpathSync.native(root)),
+          ...(options.builderId === undefined ? {} : { builderId: options.builderId }),
+          ...(options.nonce === undefined && manifest.nonce === undefined
+            ? {}
+            : { nonce: options.nonce ?? manifest.nonce }),
+        });
+
+  const payloadBytes = Buffer.from(canonicalAssuranceJsonV1(statement), "utf8");
+  const dsse = signDsseEnvelopeV1(DSSE_PAYLOAD_TYPE_IN_TOTO, payloadBytes, privKey, keyId);
+  const format = options.format ?? "dsse";
+  const attestation = format === "sigstore-bundle" ? wrapSigstoreBundleV03V1(dsse, pubPem, keyId) : dsse;
+  const serialized = `${JSON.stringify(attestation, null, 2)}\n`;
+  const attestationSha =
+    options.storeInCas === true
+      ? putCasObjectV1(root, serialized).sha256
+      : sha256HexV1(serialized);
+
+  return {
+    evidence_id: manifest.evidence_id,
+    manifest_sha256: manifest.manifest_sha256,
+    format,
+    trust_tier: trustTier,
+    key_id: keyId,
+    public_key_pem: pubPem,
+    attestation_sha256: attestationSha,
+    attestation,
+  };
+}
+
+/** Verifies both local CAS integrity and DSSE/Sigstore attestation binding for an evidence record. */
+export function verifyEvidenceAttestationV1(
+  repoRoot: string,
+  idOrLatest: string,
+  attestation: unknown,
+  trustedKeys: readonly TrustedVerificationKeyV1[],
+  options: { readonly expectedNonce?: string } = {},
+): VerifyAttestationResultV1 {
+  if (idOrLatest.trim().toLowerCase() === "all") {
+    return {
+      verified: false,
+      evidence_id: idOrLatest,
+      manifest_status: "INCOMPLETE",
+      trust_tier: "UNSIGNED",
+      matched_key_id: null,
+      reason_code: "MANIFEST_NOT_VERIFIED",
+      issues: ["Attestation verification requires a single evidence id or 'latest'."],
+    };
+  }
+  const root = resolve(repoRoot);
+  const evVerify = verifyEvidenceV1(root, idOrLatest);
+  const item = evVerify.items[0]!;
+  if (evVerify.status !== "CONTENT_INTEGRITY_VERIFIED") {
+    return {
+      verified: false,
+      evidence_id: idOrLatest,
+      manifest_status: evVerify.status,
+      trust_tier: "UNSIGNED",
+      matched_key_id: null,
+      reason_code: "MANIFEST_NOT_VERIFIED",
+      issues: item.issues,
+    };
+  }
+  const manifest = readEvidenceManifestV1(root, item.evidence_id)!;
+  const sigResult =
+    isObjectRecord(attestation) && attestation.mediaType === SIGSTORE_BUNDLE_MEDIA_TYPE_V03
+      ? verifySigstoreBundleV03V1(attestation, trustedKeys)
+      : verifyDsseEnvelopeV1(attestation, trustedKeys);
+  if (!sigResult.verified || sigResult.statement === null) {
+    return {
+      verified: false,
+      evidence_id: manifest.evidence_id,
+      manifest_status: evVerify.status,
+      trust_tier: sigResult.trust_tier,
+      matched_key_id: sigResult.matched_key_id,
+      reason_code: sigResult.verified ? "MISSING_IN_TOTO_STATEMENT" : sigResult.reason_code,
+      issues: [sigResult.verified ? "Signed payload is not a valid in-toto Statement v1." : sigResult.reason],
+    };
+  }
+
+  const issues: string[] = [];
+  const hasManifestSubject = sigResult.statement.subject.some(
+    (s) => s.digest.sha256 === manifest.manifest_sha256,
+  );
+  const hasPayloadSubject = sigResult.statement.subject.some(
+    (s) => s.digest.sha256 === manifest.payload_sha256,
+  );
+  if (!hasManifestSubject || !hasPayloadSubject) {
+    issues.push("Attestation subject digests do not bind both manifest_sha256 and payload_sha256.");
+  }
+  if (
+    sigResult.statement.predicateType === ASCOUT_EVIDENCE_PREDICATE_TYPE_V1 &&
+    sigResult.statement.predicate.evidence_id !== manifest.evidence_id
+  ) {
+    issues.push("Attestation predicate evidence_id does not match manifest.");
+  }
+  if (options.expectedNonce !== undefined && sigResult.statement.predicate.nonce !== options.expectedNonce) {
+    issues.push("Attestation nonce does not match expected replay-resistance nonce.");
+  }
+
+  return {
+    verified: issues.length === 0,
+    evidence_id: manifest.evidence_id,
+    manifest_status: evVerify.status,
+    trust_tier: issues.length === 0 ? sigResult.trust_tier : "UNSIGNED",
+    matched_key_id: issues.length === 0 ? sigResult.matched_key_id : null,
+    reason_code: issues.length === 0 ? "ATTESTATION_VERIFIED" : "SUBJECT_OR_NONCE_MISMATCH",
+    issues,
+  };
+}
+
+/** Audits stored .ascout/ evidence manifests for schema compatibility and optionally cleans temp files. */
+export async function migrateEvidenceStoreV1(
+  repoRoot: string,
+  options: { readonly dryRun?: boolean; readonly skipLock?: boolean } = {},
+): Promise<EvidenceMigrationReportV1> {
+  const root = resolve(repoRoot);
+  const dryRun = options.dryRun === true;
+  const listed = listEvidenceManifestsV1(root);
+  const recovery = await recoverEvidenceStoreV1(root, { dryRun, skipLock: options.skipLock === true });
+  return {
+    checked: listed.manifests.length + listed.corrupt_files.length,
+    current: listed.manifests.length,
+    needs_migration: listed.corrupt_files.length,
+    corrupt: listed.corrupt_files,
+    dry_run: dryRun,
+    removed_temp_files: recovery.removed_temp_files,
+  };
 }

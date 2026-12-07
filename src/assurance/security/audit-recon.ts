@@ -91,6 +91,8 @@ export function classifySecurityFileV1(relPath: string): SecurityFileCategoryV1 
   if (
     base === "package.json" ||
     base === "package-lock.json" ||
+    base === "pnpm-lock.yaml" ||
+    base === "yarn.lock" ||
     base === "cargo.toml" ||
     base === "cargo.lock" ||
     base === "requirements.txt" ||
@@ -102,7 +104,7 @@ export function classifySecurityFileV1(relPath: string): SecurityFileCategoryV1 
   if (ext === ".py") return "python";
   if (ext === ".rs") return "rust";
   if (ext === ".sh" || ext === ".bash") return "shell";
-  if (base === ".env" || ext === ".json" || ext === ".env" || base.startsWith(".env.") || ext === ".yml" || ext === ".yaml" || ext === ".toml") {
+  if (base === ".env" || ext === ".json" || base.startsWith(".env.") || ext === ".yml" || ext === ".yaml" || ext === ".toml") {
     return "json_or_env";
   }
   return null;
@@ -211,9 +213,15 @@ function collectAttackSurfaces(
   }
 }
 
+export interface SecurityReconShardV1 {
+  readonly index: number;
+  readonly total: number;
+}
+
 export interface SecurityReconOptionsV1 {
   readonly maxFileBytes?: number;
   readonly maxFiles?: number;
+  readonly shard?: SecurityReconShardV1;
   readonly readdir?: (absDir: string) => readonly string[];
   readonly lstat?: (absPath: string) => { isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean };
 }
@@ -235,6 +243,15 @@ export function runSecurityReconV1(
   const omitted: OmittedSecurityFileV1[] = [];
   const excludedDirs: string[] = [];
   const surfaces = new Set<AttackSurfaceKindV1>();
+
+  const shard = options.shard;
+  if (
+    shard !== undefined &&
+    (!Number.isSafeInteger(shard.total) || shard.total < 1 || !Number.isSafeInteger(shard.index) || shard.index < 1 || shard.index > shard.total)
+  ) {
+    throw new RangeError(`Invalid security scan shard ${shard.index}/${shard.total}; expected 1 <= index <= total.`);
+  }
+  let eligibleIndex = 0;
 
   const stack: Array<{ readonly abs: string; readonly rel: string }> = [{ abs: root, rel: "" }];
   while (stack.length > 0) {
@@ -276,6 +293,11 @@ export function runSecurityReconV1(
       const category = classifySecurityFileV1(rel);
       if (category === null) {
         unsupported.push(rel);
+        continue;
+      }
+      const inShard = shard === undefined || (eligibleIndex % shard.total) === (shard.index - 1);
+      eligibleIndex += 1;
+      if (!inShard) {
         continue;
       }
       if (scanned.length >= maxFiles) {

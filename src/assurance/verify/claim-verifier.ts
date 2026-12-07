@@ -1,5 +1,6 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { defaultRunSafeGitBufferV2 } from "../review/git-review-scope.js";
 
 import { redactSecretMarkers } from "../../browser/secret-markers.js";
 import { composeSourceState } from "../../check.js";
@@ -40,10 +41,26 @@ export const CLAIM_PREDICATE_KINDS = [
   "installer_verified",
   "artifact_matches_manifest",
   "regression_resolved",
+  "files_created",
+  "files_deleted",
+  "dependencies_installed",
+  "benchmark_verified",
+  "git_commit_verified",
+  "pull_request_verified",
+  "ci_verified",
+  "deployment_verified",
+  "project_completed",
 ] as const;
 
 export type ClaimPredicateKindV1 = (typeof CLAIM_PREDICATE_KINDS)[number];
 export type ClaimPredicateStatusV1 = "VERIFIED" | "REFUTED" | "INCOMPLETE" | "NOT_VERIFIED";
+export type ClaimClassificationV1 =
+  | "VERIFIED"
+  | "REFUTED"
+  | "INSUFFICIENT_EVIDENCE"
+  | "INVALID_EVIDENCE"
+  | "STALE_EVIDENCE"
+  | "UNSUPPORTED_CLAIM";
 export type ClaimVerifyVerdictV1 =
   | "VERIFIED"
   | "REFUTED"
@@ -84,18 +101,27 @@ export interface ClaimPredicateInputV1 {
   readonly expected_head_sha?: string;
   readonly expected_platform?: ClaimPlatformV1;
   readonly expected_node_major?: number;
+  readonly commit_sha?: string;
+  readonly commit_subject?: string;
+  readonly allow_skipped?: boolean;
+  readonly required_domains?: readonly EvidenceKindV1[];
+  readonly min_cases?: number;
+  readonly pr_number?: number;
+  readonly environment_name?: string;
 }
 
 export interface ClaimInputManifestV1 {
   readonly version: 1;
   readonly agent?: string;
+  readonly strict_kinds?: boolean;
   readonly claims: readonly ClaimPredicateInputV1[];
 }
 
 export interface ClaimPredicateResultV1 {
   readonly id: string;
-  readonly kind: ClaimPredicateKindV1;
+  readonly kind: ClaimPredicateKindV1 | string;
   readonly status: ClaimPredicateStatusV1;
+  readonly classification?: ClaimClassificationV1;
   readonly reason_code: string;
   readonly detail: string;
   readonly supporting_evidence_refs: readonly string[];
@@ -131,6 +157,7 @@ export type ClaimManifestLoadResultV1 =
 
 export interface VerifyClaimsOptionsV1 {
   readonly record?: boolean;
+  readonly allowUnsupportedClaims?: boolean;
   readonly readSourceState?: (repoRoot: string) => SourceStateV1;
   readonly readCasObject?: typeof getCasObjectV1;
 }
@@ -250,11 +277,37 @@ function isSafeEvidenceIdV1(rawId: string): boolean {
   return !rawId.includes("\0") && !rawId.includes("..") && isValidEvidenceIdV1(rawId);
 }
 
+/** Maps predicate status and reason code to the canonical 6-state assurance classification. */
+export function classifyPredicateResultV1(
+  status: ClaimPredicateStatusV1,
+  reasonCode: string,
+): ClaimClassificationV1 {
+  if (status === "VERIFIED") return "VERIFIED";
+  if (status === "REFUTED") return "REFUTED";
+  if (reasonCode === "UNSUPPORTED_CLAIM_KIND") return "UNSUPPORTED_CLAIM";
+  if (reasonCode === "STALE_EVIDENCE" || reasonCode === "REVISION_MISMATCH") return "STALE_EVIDENCE";
+  if (
+    reasonCode === "EVIDENCE_STORE_TAMPERED" ||
+    reasonCode === "TAMPERED_EVIDENCE" ||
+    reasonCode === "RECORDED_EVIDENCE_INVALID" ||
+    reasonCode === "INVALID_SECURITY_PAYLOAD" ||
+    reasonCode === "BASELINE_EVIDENCE_INVALID" ||
+    reasonCode === "INVALID_BASELINE_DOMAIN"
+  ) {
+    return "INVALID_EVIDENCE";
+  }
+  return "INSUFFICIENT_EVIDENCE";
+}
+
 /**
  * Loads and schema-validates an agent completion claim manifest strictly contained within
  * `repoRoot`.
  */
-export function loadClaimManifestV1(repoRoot: string, rawPath: string): ClaimManifestLoadResultV1 {
+export function loadClaimManifestV1(
+  repoRoot: string,
+  rawPath: string,
+  options: { readonly allowUnsupportedClaims?: boolean } = {},
+): ClaimManifestLoadResultV1 {
   const canonicalRoot = canonicalRepositoryRoot(repoRoot);
   const pathCheck = validateContainedClaimPathV1(canonicalRoot, rawPath, "Claims path", true);
   if (pathCheck.kind === "error") {
@@ -278,17 +331,22 @@ export function loadClaimManifestV1(repoRoot: string, rawPath: string): ClaimMan
   if (parsed.agent !== undefined && typeof parsed.agent !== "string") {
     return { kind: "error", message: "Claims manifest agent must be a string." };
   }
+  if (parsed.strict_kinds !== undefined && typeof parsed.strict_kinds !== "boolean") {
+    return { kind: "error", message: "Claims manifest strict_kinds must be a boolean." };
+  }
   if (!Array.isArray(parsed.claims) || parsed.claims.length > MAX_CLAIMS_COUNT) {
     return { kind: "error", message: `Claims manifest claims must be an array of at most ${MAX_CLAIMS_COUNT} items.` };
   }
 
+  const allowUnsupported = options.allowUnsupportedClaims === true || parsed.strict_kinds === false;
   const normalizedClaims: ClaimPredicateInputV1[] = [];
   for (let i = 0; i < parsed.claims.length; i += 1) {
     const item = parsed.claims[i];
     if (!isPlainRecord(item) || typeof item.kind !== "string") {
       return { kind: "error", message: `claims[${i}] must be a JSON object with a string kind.` };
     }
-    if (!(CLAIM_PREDICATE_KINDS as readonly string[]).includes(item.kind)) {
+    const isKnownKind = (CLAIM_PREDICATE_KINDS as readonly string[]).includes(item.kind);
+    if (!isKnownKind && !allowUnsupported) {
       return { kind: "error", message: `claims[${i}].kind is unsupported: ${item.kind}` };
     }
     if (item.id !== undefined && (typeof item.id !== "string" || item.id.trim() === "")) {
@@ -301,7 +359,13 @@ export function loadClaimManifestV1(repoRoot: string, rawPath: string): ClaimMan
     const id = typeof item.id === "string" ? item.id.trim() : `claim-${i + 1}`;
 
     let paths: string[] | undefined;
-    if (kind === "files_changed" || kind === "feature_implemented") {
+    if (
+      kind === "files_changed" ||
+      kind === "files_created" ||
+      kind === "files_deleted" ||
+      kind === "feature_implemented" ||
+      (kind === "git_commit_verified" && item.paths !== undefined)
+    ) {
       if (!Array.isArray(item.paths) || item.paths.length === 0 || item.paths.length > MAX_PATHS_PER_CLAIM) {
         return { kind: "error", message: `claims[${i}].paths must contain 1..${MAX_PATHS_PER_CLAIM} paths.` };
       }
@@ -367,17 +431,31 @@ export function loadClaimManifestV1(repoRoot: string, rawPath: string): ClaimMan
         message: `claims[${i}] (artifact_matches_manifest) requires expected_sha256 or evidence_id.`,
       };
     }
-    for (const optStrKey of ["task", "rule_id", "path", "journey_id", "command", "endpoint", "artifact_role", "expected_head_sha"] as const) {
+    for (const optStrKey of ["task", "rule_id", "path", "journey_id", "command", "endpoint", "artifact_role", "expected_head_sha", "commit_sha", "commit_subject", "environment_name"] as const) {
       const val = item[optStrKey];
       if (val !== undefined && (typeof val !== "string" || val.trim() === "")) {
         return { kind: "error", message: `claims[${i}].${optStrKey} must be a non-empty string when provided.` };
       }
     }
-    for (const optIntKey of ["expected_status", "expected_node_major"] as const) {
+    for (const optIntKey of ["expected_status", "expected_node_major", "min_cases", "pr_number"] as const) {
       const val = item[optIntKey];
       if (val !== undefined && (!Number.isSafeInteger(val) || (val as number) <= 0)) {
         return { kind: "error", message: `claims[${i}].${optIntKey} must be a positive integer when provided.` };
       }
+    }
+    if (item.allow_skipped !== undefined && typeof item.allow_skipped !== "boolean") {
+      return { kind: "error", message: `claims[${i}].allow_skipped must be a boolean.` };
+    }
+    let requiredDomains: EvidenceKindV1[] | undefined;
+    if (item.required_domains !== undefined) {
+      if (
+        !Array.isArray(item.required_domains) ||
+        item.required_domains.length === 0 ||
+        item.required_domains.some((k) => typeof k !== "string" || !(EVIDENCE_KINDS as readonly string[]).includes(k))
+      ) {
+        return { kind: "error", message: `claims[${i}].required_domains must contain valid Ascout evidence kinds.` };
+      }
+      requiredDomains = [...new Set(item.required_domains as readonly EvidenceKindV1[])];
     }
     if (item.domain !== undefined && (typeof item.domain !== "string" || !(REGRESSION_DOMAINS as readonly string[]).includes(item.domain))) {
       return { kind: "error", message: `claims[${i}].domain must be one of check, test, browser, runtime.` };
@@ -422,7 +500,14 @@ export function loadClaimManifestV1(repoRoot: string, rawPath: string): ClaimMan
         ? { expected_platform: item.expected_platform as ClaimPlatformV1 }
         : {}),
       ...(typeof item.expected_node_major === "number" ? { expected_node_major: item.expected_node_major } : {}),
+      ...(typeof item.commit_sha === "string" ? { commit_sha: item.commit_sha.trim() } : {}),
+      ...(typeof item.commit_subject === "string" ? { commit_subject: item.commit_subject.trim() } : {}),
+      ...(typeof item.allow_skipped === "boolean" ? { allow_skipped: item.allow_skipped } : {}),
+      ...(typeof item.min_cases === "number" ? { min_cases: item.min_cases } : {}),
+      ...(typeof item.pr_number === "number" ? { pr_number: item.pr_number } : {}),
+      ...(typeof item.environment_name === "string" ? { environment_name: item.environment_name.trim() } : {}),
       ...(kinds === undefined ? {} : { kinds }),
+      ...(requiredDomains === undefined ? {} : { required_domains: requiredDomains }),
     });
   }
 
@@ -432,6 +517,7 @@ export function loadClaimManifestV1(repoRoot: string, rawPath: string): ClaimMan
     manifest: {
       version: 1,
       ...(typeof parsed.agent === "string" ? { agent: parsed.agent } : {}),
+      ...(typeof parsed.strict_kinds === "boolean" ? { strict_kinds: parsed.strict_kinds } : {}),
       claims: normalizedClaims,
     },
   };
@@ -626,6 +712,28 @@ function refutedPredicate(
   };
 }
 
+function validateClaimPathsArrayV1(
+  canonicalRoot: string,
+  rawPaths: unknown,
+  label: string,
+): readonly string[] {
+  if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+    throw new Error(`${label} predicate must include at least one contained path.`);
+  }
+  const claimed: string[] = [];
+  for (const rawEntry of rawPaths) {
+    if (typeof rawEntry !== "string") {
+      throw new Error(`${label} path entries must be strings.`);
+    }
+    const entryCheck = validateContainedClaimPathV1(canonicalRoot, rawEntry, `${label} path`, false);
+    if (entryCheck.kind === "error") {
+      throw new Error(entryCheck.message);
+    }
+    claimed.push(entryCheck.pathRel);
+  }
+  return [...new Set(claimed)];
+}
+
 function checkRevisionAndEnvBindings(
   id: string,
   predicate: ClaimPredicateInputV1,
@@ -688,6 +796,7 @@ export async function verifyClaimsV1(
   const sourceIdentity = `${startSource.head_sha}:${startSource.tree_digest}`;
   const comparison = readWorkingTreeComparison(canonicalRoot, startSource.head_sha);
   const actualChangedPaths = new Set<string>(comparison.changed_files.map((item) => item.path));
+  const changeKindByPath = new Map<string, string>(comparison.changed_files.map((item) => [item.path, item.change_kind]));
   const gitRef = `git:working-tree-comparison:${startSource.head_sha}:${startSource.tree_digest}`;
 
   const listed = listEvidenceManifestsV1(canonicalRoot);
@@ -715,22 +824,61 @@ export async function verifyClaimsV1(
       results.push(envMismatch);
       continue;
     }
-    if (predicate.kind === "files_changed") {
-      if (!Array.isArray(predicate.paths) || predicate.paths.length === 0) {
-        throw new Error("files_changed predicate must include at least one contained path.");
+    if (predicate.kind === "files_changed" || predicate.kind === "files_created" || predicate.kind === "files_deleted") {
+      const uniqueClaimed = validateClaimPathsArrayV1(canonicalRoot, predicate.paths, predicate.kind);
+      if (predicate.kind === "files_created") {
+        const failed = uniqueClaimed.filter((p) => {
+          const kind = changeKindByPath.get(p);
+          const st = lstatSync(join(canonicalRoot, p), { bigint: true, throwIfNoEntry: false });
+          return (kind !== "added" && kind !== "untracked") || st === undefined || st.isSymbolicLink() || !st.isFile();
+        });
+        results.push(
+          failed.length === 0
+            ? {
+                id,
+                kind: "files_created",
+                status: "VERIFIED",
+                reason_code: "FILES_CREATED_VERIFIED",
+                detail: `All ${uniqueClaimed.length} claimed created file(s) exist cleanly as added/untracked in Git.`,
+                supporting_evidence_refs: [gitRef],
+                contradicting_evidence_refs: [],
+              }
+            : refutedPredicate(
+                id,
+                "files_created",
+                "FILES_CREATED_CONTRADICTED",
+                `Claimed created path(s) missing or not newly created: ${failed.map((m) => sanitizeAssuranceTextV1(m, canonicalRoot)).join(", ")}`,
+                [gitRef],
+              ),
+        );
+        continue;
       }
-      const claimed: string[] = [];
-      for (const rawEntry of predicate.paths) {
-        if (typeof rawEntry !== "string") {
-          throw new Error("files_changed path entries must be strings.");
-        }
-        const entryCheck = validateContainedClaimPathV1(canonicalRoot, rawEntry, "files_changed path", false);
-        if (entryCheck.kind === "error") {
-          throw new Error(entryCheck.message);
-        }
-        claimed.push(entryCheck.pathRel);
+      if (predicate.kind === "files_deleted") {
+        const failed = uniqueClaimed.filter((p) => {
+          const st = lstatSync(join(canonicalRoot, p), { bigint: true, throwIfNoEntry: false });
+          return changeKindByPath.get(p) !== "deleted" || st !== undefined;
+        });
+        results.push(
+          failed.length === 0
+            ? {
+                id,
+                kind: "files_deleted",
+                status: "VERIFIED",
+                reason_code: "FILES_DELETED_VERIFIED",
+                detail: `All ${uniqueClaimed.length} claimed deleted file(s) are absent from disk and marked deleted in Git.`,
+                supporting_evidence_refs: [gitRef],
+                contradicting_evidence_refs: [],
+              }
+            : refutedPredicate(
+                id,
+                "files_deleted",
+                "FILES_DELETED_CONTRADICTED",
+                `Claimed deleted path(s) remain on disk or not deleted in Git: ${failed.map((m) => sanitizeAssuranceTextV1(m, canonicalRoot)).join(", ")}`,
+                [gitRef],
+              ),
+        );
+        continue;
       }
-      const uniqueClaimed = [...new Set(claimed)];
       const missing = uniqueClaimed.filter((p) => !actualChangedPaths.has(p));
       const extraMismatch = predicate.exact === true && actualChangedPaths.size !== uniqueClaimed.length;
       if (missing.length === 0 && !extraMismatch) {
@@ -774,8 +922,9 @@ export async function verifyClaimsV1(
       );
       if (base.status === "VERIFIED" && predicate.kind === "tests_passed") {
         const chosen = byId.get(base.supporting_evidence_refs[0]!)!;
-        const tasks = extractTaskRecords(readVerifiedCasJson(canonicalRoot, chosen, readCas));
-        if (tasks !== null && tasks.length > 0) {
+        const payload = readVerifiedCasJson(canonicalRoot, chosen, readCas);
+        const tasks = extractTaskRecords(payload);
+        if (tasks !== null) {
           const hasPassingTestTask = tasks.some(
             (t) => taskPassed(t) && typeof t.task_id === "string" && /test/iu.test(t.task_id),
           );
@@ -790,6 +939,69 @@ export async function verifyClaimsV1(
             );
             continue;
           }
+        }
+        if (isPlainRecord(payload)) {
+          let executed: number | null = null;
+          if (typeof payload.executed === "number") {
+            executed = payload.executed;
+          } else if (typeof payload.tests_run === "number") {
+            executed = payload.tests_run;
+          }
+          const skipped = typeof payload.skipped === "number" ? payload.skipped : 0;
+          if (executed === 0) {
+            results.push(
+              refutedPredicate(
+                id,
+                "tests_passed",
+                "ZERO_TESTS_EXECUTED",
+                `Recorded test evidence ${chosen.evidence_id} executed 0 test assertions.`,
+                [chosen.evidence_id],
+              ),
+            );
+            continue;
+          }
+          if (skipped > 0 && predicate.allow_skipped !== true) {
+            results.push(
+              incompletePredicate(
+                id,
+                "tests_passed",
+                "SKIPPED_TESTS_PRESENT",
+                `Recorded test evidence ${chosen.evidence_id} includes ${skipped} skipped test(s).`,
+              ),
+            );
+            continue;
+          }
+        }
+        const boundReviews = listed.manifests.filter(
+          (m) =>
+            m.kind === "review" &&
+            manifestMatchesSourceV1(m, startSource) &&
+            statusById.get(m.evidence_id) === "CONTENT_INTEGRITY_VERIFIED" &&
+            m.exit_code === 1,
+        );
+        let misleadingReviewRef: string | null = null;
+        for (const rev of boundReviews) {
+          const revPayload = readVerifiedCasJson(canonicalRoot, rev, readCas);
+          if (
+            isPlainRecord(revPayload) &&
+            Array.isArray(revPayload.findings) &&
+            revPayload.findings.some((f) => isPlainRecord(f) && (f.rule_id === "REV013" || f.rule_id === "REV014"))
+          ) {
+            misleadingReviewRef = rev.evidence_id;
+            break;
+          }
+        }
+        if (misleadingReviewRef !== null) {
+          results.push(
+            refutedPredicate(
+              id,
+              "tests_passed",
+              "MISLEADING_TEST_EVIDENCE",
+              `Source-bound deterministic review ${misleadingReviewRef} detected assertionless/tautological or skipped tests (REV013/REV014).`,
+              [misleadingReviewRef],
+            ),
+          );
+          continue;
         }
       }
       results.push(base);
@@ -1379,7 +1591,328 @@ export async function verifyClaimsV1(
       continue;
     }
 
+    if (predicate.kind === "dependencies_installed") {
+      if (storeTampered || predicate.evidence_id !== undefined) {
+        results.push(
+          evaluateManifestBackedPredicate(
+            id,
+            "dependencies_installed",
+            ["check", "test"],
+            predicate.evidence_id,
+            true,
+            startSource,
+            listed.manifests,
+            statusById,
+            storeTampered,
+          ),
+        );
+        continue;
+      }
+      const lockCandidates = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "requirements.txt"];
+      const hasLock = lockCandidates.some((f) => {
+        const st = lstatSync(join(canonicalRoot, f), { bigint: true, throwIfNoEntry: false });
+        return st !== undefined && !st.isSymbolicLink() && st.isFile();
+      });
+      const hasInstallDir = ["node_modules", "target"].some((d) => {
+        const abs = join(canonicalRoot, d);
+        const st = lstatSync(abs, { bigint: true, throwIfNoEntry: false });
+        if (st === undefined || st.isSymbolicLink() || !st.isDirectory()) return false;
+        return readdirSync(abs).length > 0;
+      });
+      if (hasLock && hasInstallDir) {
+        results.push({
+          id,
+          kind: "dependencies_installed",
+          status: "VERIFIED",
+          reason_code: "DEPENDENCIES_INSTALLED",
+          detail: "Repository lockfile and non-empty physical dependency installation directory exist.",
+          supporting_evidence_refs: [gitRef],
+          contradicting_evidence_refs: [],
+        });
+      } else {
+        results.push(
+          evaluateManifestBackedPredicate(
+            id,
+            "dependencies_installed",
+            ["check", "test"],
+            undefined,
+            true,
+            startSource,
+            listed.manifests,
+            statusById,
+            storeTampered,
+          ),
+        );
+      }
+      continue;
+    }
+
+    if (predicate.kind === "benchmark_verified") {
+      const base = evaluateManifestBackedPredicate(
+        id,
+        "benchmark_verified",
+        ["benchmark"],
+        predicate.evidence_id,
+        true,
+        startSource,
+        listed.manifests,
+        statusById,
+        storeTampered,
+      );
+      if (base.status === "VERIFIED" && predicate.min_cases !== undefined) {
+        const chosen = byId.get(base.supporting_evidence_refs[0]!)!;
+        const payload = readVerifiedCasJson(canonicalRoot, chosen, readCas);
+        const totalCases = isPlainRecord(payload) && typeof payload.total_cases === "number" ? payload.total_cases : 0;
+        if (totalCases < predicate.min_cases) {
+          results.push(
+            incompletePredicate(
+              id,
+              "benchmark_verified",
+              "INSUFFICIENT_BENCHMARK_CASES",
+              `Benchmark evidence executed ${totalCases} case(s), below claimed min_cases=${predicate.min_cases}.`,
+            ),
+          );
+          continue;
+        }
+      }
+      results.push(base);
+      continue;
+    }
+
+    if (predicate.kind === "git_commit_verified") {
+      const sha = predicate.commit_sha ?? startSource.head_sha;
+      if (!/^[0-9a-f]{7,64}$/iu.test(sha)) {
+        results.push(
+          refutedPredicate(id, "git_commit_verified", "INVALID_COMMIT_REF", "Claimed commit SHA is malformed.", [gitRef]),
+        );
+        continue;
+      }
+      const revParse = defaultRunSafeGitBufferV2(canonicalRoot, ["rev-parse", "--verify", `${sha}^{commit}`]);
+      const resolvedSha = revParse.ok ? revParse.stdout.toString("utf8").trim() : "";
+      if (resolvedSha.length === 0) {
+        results.push(
+          refutedPredicate(
+            id,
+            "git_commit_verified",
+            "COMMIT_NOT_FOUND",
+            `Claimed commit ${sanitizeAssuranceTextV1(sha, canonicalRoot)} does not exist in Git history.`,
+            [gitRef],
+          ),
+        );
+        continue;
+      }
+      if (predicate.commit_subject !== undefined) {
+        const showRes = defaultRunSafeGitBufferV2(canonicalRoot, ["show", "-s", "--format=%s", resolvedSha]);
+        const subject = showRes.stdout.toString("utf8").trim();
+        if (!showRes.ok || !subject.includes(predicate.commit_subject)) {
+          results.push(
+            refutedPredicate(
+              id,
+              "git_commit_verified",
+              "COMMIT_SUBJECT_MISMATCH",
+              `Commit ${resolvedSha.slice(0, 12)} subject does not match expected substring.`,
+              [gitRef],
+            ),
+          );
+          continue;
+        }
+      }
+      if (predicate.paths !== undefined) {
+        const claimedPaths = validateClaimPathsArrayV1(canonicalRoot, predicate.paths, "git_commit_verified");
+        const diffTree = defaultRunSafeGitBufferV2(canonicalRoot, [
+          "diff-tree",
+          "-m",
+          "--no-commit-id",
+          "--name-only",
+          "-r",
+          "--root",
+          resolvedSha,
+        ]);
+        const changedInCommit = new Set(diffTree.stdout.toString("utf8").split(/\r?\n/u).filter(Boolean));
+        const missingPaths = claimedPaths.filter((p) => !changedInCommit.has(p));
+        if (missingPaths.length > 0) {
+          results.push(
+            refutedPredicate(
+              id,
+              "git_commit_verified",
+              "COMMIT_PATHS_MISMATCH",
+              `Commit ${resolvedSha.slice(0, 12)} did not modify claimed path(s): ${missingPaths.map((p) => sanitizeAssuranceTextV1(p, canonicalRoot)).join(", ")}`,
+              [gitRef],
+            ),
+          );
+          continue;
+        }
+      }
+      results.push({
+        id,
+        kind: "git_commit_verified",
+        status: "VERIFIED",
+        reason_code: "GIT_COMMIT_VERIFIED",
+        detail: `Git commit ${resolvedSha.slice(0, 12)} verified cleanly in local repository history.`,
+        supporting_evidence_refs: [`git:commit:${resolvedSha}`],
+        contradicting_evidence_refs: [],
+      });
+      continue;
+    }
+
+    if (
+      predicate.kind === "pull_request_verified" ||
+      predicate.kind === "ci_verified" ||
+      predicate.kind === "deployment_verified"
+    ) {
+      const targetKinds: readonly EvidenceKindV1[] =
+        predicate.kind === "deployment_verified" ? ["runtime", "release", "verify"] : ["verify", "release", "check"];
+      const base = evaluateManifestBackedPredicate(
+        id,
+        predicate.kind,
+        targetKinds,
+        predicate.evidence_id,
+        true,
+        startSource,
+        listed.manifests,
+        statusById,
+        storeTampered,
+      );
+      if (base.status === "VERIFIED" && (predicate.pr_number !== undefined || predicate.environment_name !== undefined)) {
+        const chosen = byId.get(base.supporting_evidence_refs[0]!)!;
+        const payload = readVerifiedCasJson(canonicalRoot, chosen, readCas);
+        const prMatch =
+          predicate.pr_number === undefined ||
+          (isPlainRecord(payload) && (payload.pr_number === predicate.pr_number || payload.pull_request === predicate.pr_number));
+        const envMatch =
+          predicate.environment_name === undefined ||
+          (isPlainRecord(payload) &&
+            (payload.environment_name === predicate.environment_name || payload.environment === predicate.environment_name));
+        if (!prMatch || !envMatch) {
+          results.push(
+            incompletePredicate(
+              id,
+              predicate.kind,
+              "UNRELATED_CONTEXT_EVIDENCE",
+              `Recorded evidence ${chosen.evidence_id} does not match claimed PR/environment metadata.`,
+            ),
+          );
+          continue;
+        }
+      }
+      results.push(base);
+      continue;
+    }
+
+    if (predicate.kind === "project_completed") {
+      if (predicate.evidence_id !== undefined) {
+        results.push(
+          evaluateManifestBackedPredicate(
+            id,
+            "project_completed",
+            ["release"],
+            predicate.evidence_id,
+            true,
+            startSource,
+            listed.manifests,
+            statusById,
+            storeTampered,
+          ),
+        );
+        continue;
+      }
+      const reqDomains = predicate.required_domains ?? ["check", "review"];
+      if (!Array.isArray(reqDomains) || reqDomains.length === 0) {
+        throw new Error("project_completed predicate requires a non-empty list of valid evidence kinds.");
+      }
+      const releaseEv = evaluateManifestBackedPredicate(
+        id,
+        "project_completed",
+        ["release"],
+        undefined,
+        true,
+        startSource,
+        listed.manifests,
+        statusById,
+        storeTampered,
+      );
+      if (releaseEv.status === "VERIFIED" || releaseEv.status === "REFUTED") {
+        results.push(releaseEv);
+        continue;
+      }
+      const domainSupport: string[] = [];
+      const blocked: string[] = [];
+      let topIssue: { readonly code: string; readonly detail: string; readonly rank: number } | null = null;
+      const issueRank = (cls: ClaimClassificationV1): number =>
+        cls === "INVALID_EVIDENCE" ? 3 : cls === "STALE_EVIDENCE" ? 2 : 1;
+      for (const dom of reqDomains) {
+        const sub = evaluateManifestBackedPredicate(
+          id,
+          "project_completed",
+          [dom],
+          undefined,
+          dom !== "security",
+          startSource,
+          listed.manifests,
+          statusById,
+          storeTampered,
+        );
+        if (sub.status === "VERIFIED") {
+          domainSupport.push(...sub.supporting_evidence_refs);
+        } else if (sub.status === "REFUTED") {
+          blocked.push(...sub.contradicting_evidence_refs);
+        } else {
+          const rank = issueRank(classifyPredicateResultV1(sub.status, sub.reason_code));
+          if (topIssue === null || rank > topIssue.rank) {
+            topIssue = {
+              code: rank >= 2 ? sub.reason_code : "INSUFFICIENT_DOMAIN_EVIDENCE",
+              detail: `${dom}:${sub.reason_code}`,
+              rank,
+            };
+          }
+        }
+      }
+      if (blocked.length > 0) {
+        results.push(
+          refutedPredicate(
+            id,
+            "project_completed",
+            "PROJECT_COMPLETION_BLOCKED",
+            "Project completion claim contradicted by failing deterministic domain evidence.",
+            [...new Set(blocked)],
+          ),
+        );
+      } else if (topIssue !== null) {
+        results.push(
+          incompletePredicate(
+            id,
+            "project_completed",
+            topIssue.code,
+            `Project completion cannot be confirmed (${topIssue.detail}).`,
+          ),
+        );
+      } else {
+        results.push({
+          id,
+          kind: "project_completed",
+          status: "VERIFIED",
+          reason_code: "PROJECT_COMPLETED_VERIFIED",
+          detail: `All required completion domain(s) (${reqDomains.join(", ")}) verified on current source state.`,
+          supporting_evidence_refs: [...new Set(domainSupport)],
+          contradicting_evidence_refs: [],
+        });
+      }
+      continue;
+    }
+
     if (predicate.kind !== "evidence_recorded") {
+      if (options.allowUnsupportedClaims === true || manifest.strict_kinds === false) {
+        results.push({
+          id,
+          kind: predicate.kind,
+          status: "NOT_VERIFIED",
+          reason_code: "UNSUPPORTED_CLAIM_KIND",
+          detail: `Claim predicate kind '${sanitizeAssuranceTextV1(String(predicate.kind), canonicalRoot)}' is unsupported by this verifier version.`,
+          supporting_evidence_refs: [],
+          contradicting_evidence_refs: [],
+        });
+        continue;
+      }
       throw new Error(`Unsupported claim predicate kind: ${String(predicate.kind)}`);
     }
     const rawKinds = predicate.kinds === undefined ? ["check"] : predicate.kinds;
@@ -1524,7 +2057,10 @@ export async function verifyClaimsV1(
     exit_code: exitCode,
     reason_code: reasonCode,
     reason_text: reasonText,
-    predicates: results,
+    predicates: results.map((r) => ({
+      ...r,
+      classification: classifyPredicateResultV1(r.status, r.reason_code),
+    })),
     supporting_evidence_refs: supportingRefs,
     contradicting_evidence_refs: contradictingRefs,
     environment: envInfo,

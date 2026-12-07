@@ -407,9 +407,14 @@ export async function computeSecurityV1(
   root: string | null,
   gitleaksPath: string | null,
   signal?: AbortSignal,
+  auditOptions?: { readonly maxFiles?: number; readonly shard?: { readonly index: number; readonly total: number } },
 ): Promise<CommandResultV1<SecurityReportV1>> {
   if (gitleaksPath === null) {
-    const outcome = await runSecurityAuditV1(root, signal === undefined ? {} : { signal });
+    const outcome = await runSecurityAuditV1(root, {
+      ...(signal === undefined ? {} : { signal }),
+      ...(auditOptions?.maxFiles === undefined ? {} : { maxFiles: auditOptions.maxFiles }),
+      ...(auditOptions?.shard === undefined ? {} : { shard: auditOptions.shard }),
+    });
     if (outcome.kind === "error") return failure(outcome.message);
     return report({ engine: "ascout-security-core", report: outcome.report }, outcome.report.exit_code);
   }

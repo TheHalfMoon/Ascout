@@ -142,6 +142,8 @@ const INGEST_FLAG = "--ingest";
 const REMOTE_MODEL_FLAG = "--remote-model";
 const DRY_RUN_FLAG = "--dry-run";
 const OUT_FLAG = "--out";
+const MAX_FILES_FLAG = "--max-files";
+const SHARD_FLAG = "--shard";
 const STAGED_FLAG = "--staged";
 const COMMIT_FLAG = "--commit";
 const BASE_FLAG = "--base";
@@ -194,6 +196,8 @@ export interface CliInvocation {
   serveOptions?: ServeCommandOptionsV1;
   benchmarkOptions?: BenchmarkCommandOptionsV1;
   outPath?: string;
+  maxFiles?: number;
+  shard?: { readonly index: number; readonly total: number };
 }
 
 export class CliUsageError extends Error {
@@ -261,6 +265,8 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
   let remoteModel = false;
   let dryRun = false;
   let outPath: string | undefined;
+  let maxFiles: number | undefined;
+  let shard: { readonly index: number; readonly total: number } | undefined;
   let staged = false;
   let commit: string | undefined;
   let base: string | undefined;
@@ -641,6 +647,34 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
       continue;
     }
 
+    if (token === MAX_FILES_FLAG) {
+      if (commandToken !== "security") throw new CliUsageError(`${MAX_FILES_FLAG} is valid only with the security command.`);
+      if (maxFiles !== undefined) throw new CliUsageError(`${MAX_FILES_FLAG} may be supplied only once.`);
+      const raw = rest[index + 1] ?? "";
+      const parsed = /^\d+$/u.test(raw) ? Number(raw) : 0;
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        throw new CliUsageError(`${MAX_FILES_FLAG} requires a positive integer.`);
+      }
+      maxFiles = parsed;
+      index += 1;
+      continue;
+    }
+
+    if (token === SHARD_FLAG) {
+      if (commandToken !== "security") throw new CliUsageError(`${SHARD_FLAG} is valid only with the security command.`);
+      if (shard !== undefined) throw new CliUsageError(`${SHARD_FLAG} may be supplied only once.`);
+      const raw = rest[index + 1] ?? "";
+      const m = /^(\d+)\/(\d+)$/u.exec(raw);
+      const idx = m === null ? 0 : Number(m[1]);
+      const total = m === null ? 0 : Number(m[2]);
+      if (!Number.isSafeInteger(idx) || !Number.isSafeInteger(total) || total < 1 || idx < 1 || idx > total) {
+        throw new CliUsageError(`${SHARD_FLAG} requires <index>/<total> with 1 <= index <= total.`);
+      }
+      shard = { index: idx, total };
+      index += 1;
+      continue;
+    }
+
     throw new CliUsageError(`Unknown argument for ${commandToken}: ${token}`);
   }
 
@@ -683,6 +717,8 @@ export function parseCliArgs(argv: readonly string[]): CliInvocation {
     ...(remoteModel ? { remoteModel: true as const } : {}),
     ...(dryRun ? { dryRun: true as const } : {}),
     ...(outPath === undefined ? {} : { outPath }),
+    ...(maxFiles === undefined ? {} : { maxFiles }),
+    ...(shard === undefined ? {} : { shard }),
     ...(staged ? { staged: true as const } : {}),
     ...(commit === undefined ? {} : { commit }),
     ...(base === undefined ? {} : { base }),
@@ -702,14 +738,14 @@ export function usageText(): string {
     "  ascout pr-publish <bundle>",
     "  ascout pr-ai-review",
     "  ascout pr-ai-publish <artifact>",
-    `  ascout security [${FORMAT_FLAG} json|terminal|sarif] [${OUT_FLAG} <path>]`,
+    `  ascout security [${FORMAT_FLAG} json|terminal|sarif] [${OUT_FLAG} <path>] [${MAX_FILES_FLAG} <n>] [${SHARD_FLAG} <i/n>]`,
     `  ascout browser [--config <path>] [--url <origin>] [--allow-remote-origin] [--record] [${FORMAT_FLAG} json|terminal]`,
     `  ascout runtime [--config <path>] [${ALLOW_CHANGED_COMMAND_SURFACE}] [${CLEAN_ENV_FLAG}] [${PASS_ENV_FLAG} NAME]... [--record] [${FORMAT_FLAG} json|terminal]`,
     `  ascout verify --claims <path> [--record] [${FORMAT_FLAG} json|terminal]`,
     `  ascout release [--require <domain>]... [--record] [${FORMAT_FLAG} json|terminal]`,
     "  ascout serve [--host 127.0.0.1] [--port <port>] [--allow-exec]",
     `  ascout benchmark [--out <path>] [--record] [--format terminal|json|markdown]`,
-    "  ascout evidence <list|show|verify|diff|export|import|prune|recover|record> [options]",
+    `  ascout evidence <list|show|verify|diff|export|import|prune|recover|record|attest|migrate> [options]`,
     `  ascout report [--id <id>] [${FORMAT_FLAG} terminal|json|markdown] [--out <path>]`,
     "  ascout mcp",
     "  ascout --help | --version",
@@ -1280,13 +1316,17 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         // A deleted working directory is outside a repository.
         root = null;
       }
+      const auditOptions = {
+        ...(invocation.maxFiles === undefined ? {} : { maxFiles: invocation.maxFiles }),
+        ...(invocation.shard === undefined ? {} : { shard: invocation.shard }),
+      };
       const resolved = invocation.format === "sarif"
-        ? await runSecurityAuditV1(root, { gitleaksPath }).then((outcome) =>
+        ? await runSecurityAuditV1(root, { gitleaksPath, ...auditOptions }).then((outcome) =>
             outcome.kind === "error"
               ? { kind: "error" as const, message: outcome.message, exit_code: OPERATIONAL_ERROR_EXIT_CODE }
               : { kind: "report" as const, engine: "ascout-security-core" as const, report: outcome.report, exit_code: outcome.report.exit_code },
           )
-        : await computeSecurityV1(root, gitleaksPath).then((res) =>
+        : await computeSecurityV1(root, gitleaksPath, undefined, auditOptions).then((res) =>
             res.kind === "error"
               ? res
               : { kind: "report" as const, engine: res.report.engine, report: res.report.report, exit_code: res.exit_code },
