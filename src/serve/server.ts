@@ -1,7 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import { configuredGitleaksPathV1 } from "../assurance/security/security-gitleaks.js";
-import { sanitizeAssuranceErrorV1, sanitizeAssuranceTextV1 } from "../assurance/verify/claim-verifier.js";
+import {
+  parseClaimManifestObjectV1,
+  sanitizeAssuranceErrorV1,
+  sanitizeAssuranceTextV1,
+  verifyClaimsV1,
+} from "../assurance/verify/claim-verifier.js";
 import { composeSourceState, runCheck } from "../check.js";
 import { computeReviewV1, computeSecurityV1 } from "../command-functions.js";
 import { canonicalRepositoryRoot } from "../discovery.js";
@@ -15,6 +20,8 @@ import {
 } from "../evidence/manifest.js";
 import { refuseUnsupportedRepository } from "../git.js";
 import { acquireRunLock, RunLockError } from "../lock.js";
+import { computeCapabilitiesToolV1, computeSbomToolV1 } from "../mcp/read-tools.js";
+import { MCP_SUPPORTED_PROTOCOL_VERSIONS } from "../mcp/server.js";
 import { evaluateReleaseReadinessV1 } from "../quality/release-command.js";
 import { ASCOUT_PACKAGE_VERSION } from "../version.js";
 import {
@@ -109,6 +116,7 @@ export interface ServeServerOptionsV1 {
   readonly signal?: AbortSignal;
   readonly execTimeoutMs?: number;
   readonly maxResponseBytes?: number;
+  readonly computeSbom?: typeof computeSbomToolV1;
 }
 
 export interface ServeServerHandleV1 {
@@ -246,6 +254,7 @@ export async function startServeHttpServerV1(
     options.gitleaksPath === undefined ? configuredGitleaksPathV1() : options.gitleaksPath;
   const maxResponseBytes = options.maxResponseBytes ?? MAX_SERVE_JSON_RESPONSE_BYTES;
   const execTimeoutMs = options.execTimeoutMs ?? DEFAULT_SERVE_EXEC_TIMEOUT_MS;
+  const computeSbom = options.computeSbom ?? computeSbomToolV1;
   let boundPort = options.port;
   let expectedOrigin = `http://127.0.0.1:${boundPort}`;
   let inFlightExec = false;
@@ -382,11 +391,14 @@ export async function startServeHttpServerV1(
       const listed = listEvidenceManifestsV1(canonicalRoot);
       const integrity = verifyEvidenceV1(canonicalRoot, "all");
       const release = await evaluateReleaseReadinessV1(canonicalRoot, { record: false });
+      const attestedCount = listed.manifests.filter((m) => m.attestation_sha256 !== undefined).length;
       replyJson(res, 200, {
         ascout_version: ASCOUT_PACKAGE_VERSION,
         source,
         allow_exec: options.allowExec,
         evidence_count: listed.manifests.length,
+        attested_count: attestedCount,
+        provenance_tier: attestedCount > 0 ? "dsse_attested" : "local_content_hash_only",
         corrupt_count: listed.corrupt_files.length,
         integrity_status: integrity.status,
         release_verdict: release.verdict,
@@ -554,6 +566,53 @@ export async function startServeHttpServerV1(
     if (pathname === "/api/release" && method === "GET") {
       const release = await evaluateReleaseReadinessV1(canonicalRoot, { record: false });
       replyJson(res, 200, release);
+      return;
+    }
+
+    if (pathname === "/api/sbom" && method === "GET") {
+      const sbomOut = computeSbom(canonicalRoot);
+      if (sbomOut.kind === "error") {
+        replyError(res, 500, "SBOM_ERROR", sanitizeAssuranceTextV1(sbomOut.message, canonicalRoot));
+        return;
+      }
+      replyJson(res, 200, sanitizeJsonValuesV1(sbomOut.report, canonicalRoot));
+      return;
+    }
+
+    if (pathname === "/api/capabilities" && method === "GET") {
+      const capOut = computeCapabilitiesToolV1(MCP_SUPPORTED_PROTOCOL_VERSIONS);
+      replyJson(res, 200, capOut.report);
+      return;
+    }
+
+    if (pathname === "/api/verify") {
+      if (method !== "POST") {
+        replyError(res, 405, "METHOD_NOT_ALLOWED", "POST is required for /api/verify.");
+        return;
+      }
+      requireJsonContentTypeV1(req);
+      if (!auth.verifyCsrf(session, req.headers["x-ascout-csrf"])) {
+        replyError(res, 403, "INVALID_CSRF_TOKEN", "Missing or invalid X-Ascout-Csrf header.");
+        return;
+      }
+      const body = await readBoundedJsonBodyV1(req);
+      const parsed = parseClaimManifestObjectV1(canonicalRoot, body, {
+        allowUnsupportedClaims: body.strict_kinds === false,
+      });
+      if (parsed.kind === "error") {
+        replyError(
+          res,
+          400,
+          "INVALID_CLAIMS_MANIFEST",
+          sanitizeAssuranceTextV1(parsed.message, canonicalRoot),
+        );
+        return;
+      }
+      const report = await verifyClaimsV1(canonicalRoot, "ascout-studio-inline-claims.json", parsed.manifest, {
+        record: false,
+        allowUnsupportedClaims: parsed.manifest.strict_kinds === false,
+      });
+      replyJson(res, 200, sanitizeJsonValuesV1(report, canonicalRoot));
       return;
     }
 

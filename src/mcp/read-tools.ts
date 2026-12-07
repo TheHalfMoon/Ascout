@@ -414,7 +414,9 @@ export interface CapabilitiesToolReportV1 {
 }
 
 /** `ascout_capabilities`: machine-readable summary of supported predicates, rules, provenance, and integrations. */
-export function computeCapabilitiesToolV1(protocolVersions: readonly string[]): CommandResultV1<CapabilitiesToolReportV1> {
+export function computeCapabilitiesToolV1(
+  protocolVersions: readonly string[],
+): Extract<CommandResultV1<CapabilitiesToolReportV1>, { readonly kind: "report" }> {
   return {
     kind: "report",
     exit_code: 0,

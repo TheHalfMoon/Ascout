@@ -325,6 +325,29 @@ export function loadClaimManifestV1(
   } catch {
     return { kind: "error", message: `Malformed JSON in claims file: ${pathCheck.pathRel}` };
   }
+  const parsedResult = parseClaimManifestObjectV1(canonicalRoot, parsed, options);
+  if (parsedResult.kind === "error") {
+    return parsedResult;
+  }
+
+  return {
+    kind: "ok",
+    pathRel: pathCheck.pathRel,
+    manifest: parsedResult.manifest,
+  };
+}
+
+export type ClaimManifestParseResultV1 =
+  | { readonly kind: "ok"; readonly manifest: ClaimInputManifestV1 }
+  | { readonly kind: "error"; readonly message: string };
+
+/** Validates an in-memory parsed claim manifest object against Ascout schema and containment rules. */
+export function parseClaimManifestObjectV1(
+  repoRoot: string,
+  parsed: unknown,
+  options: { readonly allowUnsupportedClaims?: boolean } = {},
+): ClaimManifestParseResultV1 {
+  const canonicalRoot = canonicalRepositoryRoot(repoRoot);
   if (!isPlainRecord(parsed) || parsed.version !== 1) {
     return { kind: "error", message: "Claims manifest must be a JSON object with version: 1." };
   }
@@ -513,7 +536,6 @@ export function loadClaimManifestV1(
 
   return {
     kind: "ok",
-    pathRel: pathCheck.pathRel,
     manifest: {
       version: 1,
       ...(typeof parsed.agent === "string" ? { agent: parsed.agent } : {}),
