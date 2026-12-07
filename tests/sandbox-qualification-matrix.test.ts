@@ -230,8 +230,8 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
       const plantScript = [
         'const fs = require("node:fs");',
         'const path = require("node:path");',
-        'const runs = fs.readdirSync(".ascout/runs").filter((n) => !n.startsWith("."));',
-        'const destDir = path.join(".ascout/runs", runs[0], "raw/pytest");',
+        'const destDir = process.argv[2];',
+        'if (!destDir) throw new Error("missing destDir argument");',
         process.platform === "win32"
           ? `fs.symlinkSync(${JSON.stringify(outsideDir)}, path.join(destDir, "planted-junction"), "junction");`
           : `fs.symlinkSync(${JSON.stringify(outsideFile)}, path.join(destDir, "pytest-results.xml"));`,
@@ -244,15 +244,35 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
       );
       initFixtureRepo(root);
 
-      const res = await checkCliIn(root, ["check", "--sandbox"]);
-      if (res.code === 2 && res.stderr.includes("--sandbox refused")) {
-        if (sandboxRequiredOnCurrentHost()) {
-          throw new Error(`Native sandbox required on ${process.platform} but refused: ${res.stderr}`);
+      let thrown: Error | null = null;
+      try {
+        await runCheck(root, {
+          taskEnvironment: allowlistedTaskEnvironmentV1(process.env, process.platform, []),
+          prepareTaskSandbox: async (canonicalRoot) => {
+            const prepared = await prepareTaskSandboxV1(canonicalRoot);
+            if ("refused" in prepared) return prepared;
+            const { afterTask, dispose } = prepared.sandbox;
+            return {
+              sandbox: {
+                mechanism: prepared.sandbox.mechanism,
+                wrap: (file, argv, cwd, writable) => prepared.sandbox.wrap(file, [...argv, writable[0]!], cwd, writable),
+                ...(afterTask === undefined ? {} : { afterTask: (folders) => afterTask(folders) }),
+                ...(dispose === undefined ? {} : { dispose: () => dispose() }),
+              },
+            };
+          },
+        });
+      } catch (err) {
+        if (err instanceof TaskSandboxRefusedError) {
+          if (sandboxRequiredOnCurrentHost()) {
+            throw err;
+          }
+          return ctx.skip();
         }
-        return ctx.skip();
+        thrown = err instanceof Error ? err : new Error(String(err));
       }
-      expect(res.code).toBe(2);
-      expect(res.stderr).toMatch(/a sandboxed task left a link at .*raw[/\\]pytest/u);
+      expect(thrown).not.toBeNull();
+      expect(thrown!.message).toMatch(/a sandboxed task left a link at .*raw[/\\]pytest/u);
       expect(readFileSync(outsideFile, "utf8")).toBe("untouched");
     },
     600_000,
@@ -342,7 +362,7 @@ describe("Native 3-OS sandbox qualification matrix (§3 12-property matrix)", ()
       const runWithSandbox = async (repo: string): Promise<"pass" | "incomplete" | "lock_or_error"> => {
         try {
           const outcome = await runCheck(repo, {
-            taskEnvironment: allowlistedTaskEnvironmentV1(process.env, []),
+            taskEnvironment: allowlistedTaskEnvironmentV1(process.env, process.platform, []),
             prepareTaskSandbox: async (canonicalRoot) => prepareTaskSandboxV1(canonicalRoot),
           });
           return outcome.receipt.tasks.some((t) => t.task_id === "typecheck" && t.status === "PASS")
