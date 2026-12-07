@@ -3,12 +3,28 @@
 Ascout follows [Semantic Versioning](https://semver.org) for 0.x releases: a minor version may
 break compatibility, and each breaking change is listed under **Breaking**.
 
-## Unreleased
+## Unreleased (Post-0.4.0 Roadmap)
 
-- FD-4 research on macOS: the `sandbox-exec` profile now also denies sending signals to any process but
-  the task itself, including its own children. macOS CI checks a same-user process outside the sandbox:
-  the signal must fail, and the same profile without the rule must deliver it. Research evidence only: no
-  command uses the runner, and the containment tier stays T0.
+See [`docs/POST_RELEASE_ROADMAP.md`](docs/POST_RELEASE_ROADMAP.md).
+
+## 0.4.0 (Pre-Release Candidate — Founder-Reserved Distribution Gate)
+
+Prepared under Amendment A10 (PRs `#795–#812`; not published to npm and not tagged/published as a GitHub Release pending founder-reserved release/signing authorization; `"private": true` retained). AI reviews across every commit follow Amendment A09 and are explicitly labeled as non-human AI reviews. Changes since `0.3.2`:
+
+- **Self-assurance & Windows performance (Wave 1, PR #809):** Resolved all 6 pre-existing `SEC001` Python sidecar findings on Ascout itself (`0` self-audit findings), hardened CAS `.ascout/` directory/file containment, and optimized Windows `readTreeDigestV1` and tree walking (~2.03x faster `readTreeDigestV1`, ~2.47x faster `ascout security`).
+- **3-OS native sandbox qualification (PR #796–#799, Wave 2 PR #810):** Integrated native T1 containment runners across Linux (`bwrap`), macOS (`sandbox-exec`), and Windows (PowerShell AppContainer) under `check --sandbox` / `test --sandbox` (`docs/SANDBOX_QUALIFICATION.md`), preserving honest per-OS containment boundaries and host-control guards for unsupported reparse-point edge cases inside Windows AppContainer.
+- **Expanded deterministic security & review (PR #800–#801, Wave 2 PR #810):**
+  - Expanded security audit from `SEC001–SEC014` to `SEC001–SEC020` (path traversal, SSRF, JWT bypass / wildcard CORS with credentials, insecure cookies/defaults, weak password hashing, ReDoS / destructive `rmSync`), added Rust `.rs` + `Cargo.toml`/`Cargo.lock` recon/rules, and exempted Python non-security `hashlib.md5(..., usedforsecurity=False)`.
+  - Expanded deterministic review from `REV001–REV008` to `REV001–REV012`, adding `stripRustCommentsAndStringsV2` and Rust rules (`REV003`, `REV009`, `REV012`).
+- **Evidence, Test, Browser, Runtime, Claim Verify & Release Gate (PR #798, #802–#805, Wave 2 PR #810):**
+  - Content-addressed `.ascout/objects/sha256/` + hash-chained manifests (`ascout evidence`, `ascout report`).
+  - Budgeted test profiles (`quick`/`standard`/`deep`/`release`), live Playwright `ascout browser`, loopback-only `ascout runtime`.
+  - Expanded `ascout verify` to all 15 `CLAIM_PREDICATE_KINDS` with narrow-evidence guards, `expected_head_sha`/`expected_platform`/`expected_node_major`, environment reporting, and A09 fail-closed / redaction hardening.
+  - Scoreless residual-risk `ascout release` gate across required and optional domains.
+- **Ascout Studio, MCP & AscoutBench v0.4 (PR #806–#808, Wave 3 PR #811):**
+  - Added loopback-only `ascout serve` Studio UI with `GET /api/findings`, `GET /api/evidence/<id>/artifact/<sha256>` (MIME allowlist + `attachment` disposition for active types), `"review"` execution action, KPI strip, filterable Findings card, and conditional PNG preview.
+  - Expanded `ascout mcp` to 8 read-only tools (`ascout_review`, `ascout_security`, `ascout_doctor`, `ascout_test_plan`, `ascout_policy`, `ascout_last_check`, `ascout_evidence`, `ascout_release`).
+  - Expanded offline `AscoutBench` to 61 seeded cases / 16 labeled holdouts across 5 tracks with `fpr`, `fnr`, `holdout_total`, `holdout_passed`, `resource_usage`, and added `benchmarks/compare-local-tools.mjs` plus [`docs/QUICKSTART.md`](docs/QUICKSTART.md), [`docs/AGENT_INTEGRATION.md`](docs/AGENT_INTEGRATION.md), [`docs/DOGFOODING_QUALIFICATION.md`](docs/DOGFOODING_QUALIFICATION.md), and [`docs/WINDOWS_PERFORMANCE.md`](docs/WINDOWS_PERFORMANCE.md).
 
 ## 0.3.2 (2026-11-16)
 
