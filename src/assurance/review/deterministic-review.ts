@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import { extname } from "node:path";
+import { basename, extname } from "node:path";
+
+import { analyzeCfgAndTaintV1 } from "../ast/cfg-taint.js";
+import { findMultiLangIssuesV1, isSupportedMultiLangFileV1 } from "../ast/multi-lang-rules.js";
 
 import {
   extractRustTestLineRangesV1,
@@ -11,7 +14,6 @@ import {
   findPythonTestIssuesV1,
   findRustTestIssuesV1,
   isLineInRangesV1,
-  type StructuralIssueV1,
 } from "../ast/structural-parser.js";
 import { ASCOUT_PACKAGE_VERSION } from "../../version.js";
 import { escapeTerminalText } from "../../terminal-text.js";
@@ -34,9 +36,20 @@ export const SUPPORTED_REVIEW_EXTENSIONS = new Set<string>([
   ".cjs",
   ".py",
   ".rs",
+  ".go",
+  ".java",
+  ".sql",
+  ".yaml",
+  ".yml",
+  ".tf",
+  ".dockerfile",
   ".json",
   ".sh",
 ]);
+
+export function isSupportedReviewPathV2(filePath: string): boolean {
+  return SUPPORTED_REVIEW_EXTENSIONS.has(extname(filePath).toLowerCase()) || /^dockerfile(?:\..+)?$/iu.test(basename(filePath));
+}
 
 const JS_TS_EXTENSIONS = new Set<string>([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 
@@ -644,11 +657,20 @@ export function extractSwitchCaseLabelV2(rawLine: string): string | null {
   return null;
 }
 
+interface EmittableReviewIssueV2 {
+  readonly rule_id: string;
+  readonly severity: ReviewFindingSeverityV2;
+  readonly validation_status: ReviewValidationStatusV2;
+  readonly line: number;
+  readonly message: string;
+  readonly remediation: string;
+}
+
 function emitChangedStructuralIssuesV2(
   out: DeterministicReviewFindingV2[],
   rawLines: readonly string[],
   changed: ReadonlySet<number>,
-  issues: readonly StructuralIssueV1[],
+  issues: readonly EmittableReviewIssueV2[],
   filePath: string,
 ): void {
   for (const issue of issues) {
@@ -908,6 +930,11 @@ function reviewJsTsFile(
     findHardcodedBenchmarkIssuesV1(file.path, rawLines, stripped),
     file.path,
   );
+  if (!testFile) {
+    const cfgTaint = analyzeCfgAndTaintV1(file.path, content, stripped);
+    emitChangedStructuralIssuesV2(out, rawLines, changed, cfgTaint.taint_flows, file.path);
+    emitChangedStructuralIssuesV2(out, rawLines, changed, cfgTaint.cfg_defects, file.path);
+  }
 }
 
 function reviewPythonFile(
@@ -1011,6 +1038,11 @@ function reviewPythonFile(
     findHardcodedBenchmarkIssuesV1(file.path, rawLines, strippedPy),
     file.path,
   );
+  if (!testFile) {
+    const cfgTaint = analyzeCfgAndTaintV1(file.path, content, strippedPy);
+    emitChangedStructuralIssuesV2(out, rawLines, changed, cfgTaint.taint_flows, file.path);
+    emitChangedStructuralIssuesV2(out, rawLines, changed, cfgTaint.cfg_defects, file.path);
+  }
 }
 
 function reviewRustFile(
@@ -1161,7 +1193,7 @@ export function runDeterministicReviewV2(input: DeterministicReviewInputV2): Det
     }
     const ext = extname(file.path).toLowerCase();
     if (file.change_kind === "deleted") {
-      if (SUPPORTED_REVIEW_EXTENSIONS.has(ext)) {
+      if (isSupportedReviewPathV2(file.path)) {
         reviewedFiles.push(file.path);
       } else {
         unsupportedFiles.push(file.path);
@@ -1169,7 +1201,7 @@ export function runDeterministicReviewV2(input: DeterministicReviewInputV2): Det
       }
       continue;
     }
-    if (file.line_semantics !== "text" || !SUPPORTED_REVIEW_EXTENSIONS.has(ext)) {
+    if (file.line_semantics !== "text" || !isSupportedReviewPathV2(file.path)) {
       unsupportedFiles.push(file.path);
       recordUnreviewed(file);
       continue;
@@ -1213,6 +1245,8 @@ export function runDeterministicReviewV2(input: DeterministicReviewInputV2): Det
       reviewPythonFile(file, file.content, findings);
     } else if (ext === ".rs") {
       reviewRustFile(file, file.content, findings);
+    } else if (isSupportedMultiLangFileV1(file.path)) {
+      emitChangedStructuralIssuesV2(findings, rawLines, fileChanged, findMultiLangIssuesV1(file.path, file.content), file.path);
     } else {
       reviewShellFile(file, file.content, findings);
     }

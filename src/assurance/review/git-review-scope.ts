@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { extname } from "node:path";
 
 import {
   readContainedWorktreeText,
@@ -10,9 +9,9 @@ import {
   type WorkingTreeComparison,
 } from "../../git.js";
 import {
+  isSupportedReviewPathV2,
   REVIEW_MAX_FILE_BYTES,
   REVIEW_MAX_FILES,
-  SUPPORTED_REVIEW_EXTENSIONS,
   type DeterministicReviewFileInputV2,
   type ReviewChangedLineRangeV2,
   type ReviewScopeKindV2,
@@ -135,10 +134,6 @@ function resolveGitCommitRef(
     throw new Error(`Resolved Git commit for ${JSON.stringify(ref)} is not a valid commit ID.`);
   }
   return resolved;
-}
-
-function isSupportedReviewPath(filePath: string): boolean {
-  return SUPPORTED_REVIEW_EXTENSIONS.has(extname(filePath).toLowerCase());
 }
 
 type GitBlobReadV2 =
@@ -306,7 +301,7 @@ function buildGitDiffEntryInput(
   if (entry.change_kind === "deleted") {
     return buildDeletedFileInput(entry.path);
   }
-  if (!isSupportedReviewPath(entry.path)) {
+  if (!isSupportedReviewPathV2(entry.path)) {
     return buildUnsupportedEntryInput(entry);
   }
   if (entry.change_kind === "type_changed" || entry.is_non_regular_mode === true) {
@@ -551,7 +546,7 @@ export function collectDeterministicReviewScopeV2(
       start_line,
       end_line,
     }));
-    if (!isSupportedReviewPath(changed.path) || changed.line_semantics !== "text") {
+    if (!isSupportedReviewPathV2(changed.path) || changed.line_semantics !== "text") {
       files.push({
         path: changed.path,
         change_kind: changed.change_kind,
