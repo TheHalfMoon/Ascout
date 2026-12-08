@@ -272,4 +272,9 @@ check("npm uninstall removes the package and shim", uninstall.status === 0 && !e
 
 const passed = checks.every((entry) => entry.pass);
 writeFileSync(resultPath, `${JSON.stringify({ platform: process.platform, arch: process.arch, node: process.version, tarball, passed, checks }, null, 2)}\n`);
+try {
+  rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+} catch {
+  // Best-effort temporary workspace cleanup after qualification results are written.
+}
 process.exit(passed ? 0 : 1);
