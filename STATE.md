@@ -1,4 +1,4 @@
-Last updated: 2026-12-07 Asia/Riyadh · Branch: main (`0.4.0` release prep)
+Last updated: 2026-12-08 Asia/Riyadh · Branch: main (`0.5.0` release prep)
 
 ## Master Execution Program (Amendment A10)
 
@@ -21,7 +21,12 @@ On 2026-11-27, under the founder's written Master Execution Directive ("ASCOUT �
 | Wave 1 (PR #809) | Self-assurance (`0` Ascout findings on Ascout itself), CAS store hardening, Windows `src/git.ts` ~2.03x–2.47x speedup, 3-repo baseline dogfooding | **Merged** |
 | Wave 2 (PR #810) | 12-property 3-OS sandbox matrix (`docs/SANDBOX_QUALIFICATION.md`), `SEC015–SEC020` / Rust rules, `REV009–REV012` / Rust stripping, 15-predicate `ascout verify`, 9-repo anonymized dogfooding, 8-tool MCP/CLI qualification | **Merged** |
 | Wave 3 (PR #811) | 61-case / 16-holdout `AscoutBench`, `benchmarks/compare-local-tools.mjs`, Studio `/api/findings` + artifact preview + `"review"` exec, `QUICKSTART.md` / `AGENT_INTEGRATION.md` / `DOGFOODING_QUALIFICATION.md` / `WINDOWS_PERFORMANCE.md` | **Merged** |
-| Wave 4 (`chore/release-0.4.0-prep`) | `.github/scripts/rc-qualify.mjs` v0.4 checks, `0.4.0` version bump (`"private": true` retained), regenerated benchmark results, `CHANGELOG.md` / `README.md` / `STATE.md` / `POST_RELEASE_ROADMAP.md` | **In Release Prep** |
+| Wave 4 (`chore/release-0.4.0-prep`, PR #812) | `.github/scripts/rc-qualify.mjs` v0.4 checks, `0.4.0` version bump (`"private": true` retained), regenerated benchmark results, `CHANGELOG.md` / `README.md` / `STATE.md` / `POST_RELEASE_ROADMAP.md` (`208282d`) | **Merged** |
+| Excellence Wave 1 (PR #813) | EGM source study (`docs/architecture/EGM_SOURCE_INVESTIGATION_V05.md`), DSSE / in-toto / SLSA / Sigstore provenance (`ascout evidence attest` / `verify-attestation`), 24-predicate 6-state `ascout verify`, `REV013–REV018`, `SEC021–SEC023`, CycloneDX 1.5 SBOM / SPDX / OSV lockfiles, `--max-files` / `--shard` | **Merged** |
+| Excellence Wave 2 (PR #814) | Universal `ascout init --agent ... --hooks --ci` scaffolding (`src/integrations/scaffold.ts`), `ascout_sbom` & `ascout_capabilities` read-only MCP tools (10 total), Windows sandboxed Edge binary resolution & E2E | **Merged** |
+| Excellence Wave 3 (PR #815) | Upgraded Ascout Studio UI + `/api/overview` attestation fields, `/api/sbom`, `/api/capabilities`, CSRF-guarded read-only `POST /api/verify`, live Edge E2E (`e0d48c8`) | **Merged** |
+| Excellence Wave 4 (PR #816) | `AscoutBench v0.5` (`95/95` cases, `36/36` holdouts, `tpr`/`f1`, heap/CPU/disk telemetry, 160-file 2-shard scalability determinism) & `compare-local-tools.mjs` v2 (`63b5ef9`) | **Merged** |
+| Excellence Wave 5 (`chore/release-0.5.0-prep`, PR #817) | `.github/scripts/rc-qualify.mjs` 24-check v0.5 suite, `0.5.0` version bump (`"private": true` retained), refreshed `0.5.0` benchmark results, docs sync, retained `0.5.0` release packet & `0.4.0 -> 0.5.0` upgrade qualification | **In Release Prep** |
 
 ## Where Ascout stands (v0.3.2 baseline)
 

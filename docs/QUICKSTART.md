@@ -40,16 +40,17 @@ Run all commands from the root of a supported Git repository with a clean commit
 
 | Command | Purpose | Writes Evidence | Typical Exit Codes |
 | --- | --- | --- | --- |
+| `ascout init [--agent ... --hooks --ci]` | Non-destructive agent MCP, Git hook, and GitHub Actions workflow scaffolding | Optional files | `0`, `2` |
 | `ascout doctor` | Inspect toolchain, runtimes, config, and repository health | No | `0`, `2` |
 | `ascout check [--sandbox]` | Run allowlisted repository tasks (`--sandbox` enables T1 OS containment) and write a run receipt under `.ascout/runs/` | Run receipt (`ascout evidence record --from-run latest` commits to CAS) | `0`, `1`, `2`, `3`, `4` |
 | `ascout evidence record --from-run latest` | Promote the latest `check` receipt into the tamper-evident CAS `.ascout/evidence/` ledger | Yes (`--from-run`) | `0`, `2` |
-| `ascout review` | Run deterministic multi-language diff review (`REV001–REV012`, JS/TS, Python, Rust, Shell, JSON) | No | `0`, `1`, `2`, `3`, `4` |
-| `ascout security` | Run deterministic static security audit (`SEC001–SEC020`) plus optional pinned Gitleaks (always `INCOMPLETE` / exit `4` on zero findings per partial static coverage) | No | `1`, `2`, `3`, `4` |
-| `ascout verify --claims <file>` | Verify structured agent completion claims against bound git state + CAS evidence | Optional (`--record`) | `0`, `1`, `2`, `3`, `4` |
+| `ascout review` | Run deterministic multi-language diff review (`REV001–REV018`, JS/TS, Python, Rust, Shell, JSON) | No | `0`, `1`, `2`, `3`, `4` |
+| `ascout security` | Run deterministic static security audit (`SEC001–SEC023`, `--max-files`, `--shard`) plus optional pinned Gitleaks (always `INCOMPLETE` / exit `4` on zero findings per partial static coverage) | No | `1`, `2`, `3`, `4` |
+| `ascout verify --claims <file>` | Verify structured agent completion claims (24 predicates, 6 classifications) against bound git state + CAS evidence | Optional (`--record`) | `0`, `1`, `2`, `3`, `4` |
 | `ascout release` | Evaluate release readiness across recorded CAS evidence domains without masking failures or drift | Optional (`--record`) | `0`, `1`, `2`, `3`, `4` |
 | `ascout serve [--allow-exec]` | Start loopback-only (`127.0.0.1`) Ascout Studio web UI | Via `--allow-exec` | `0`, `2` |
-| `ascout mcp` | Serve read-only JSON-RPC 2.0 MCP tools on stdio | No | `0`, `2` |
-| `ascout benchmark` | Execute Ascout's offline 5-track regression suite | Optional (`--record`) | `0`, `1`, `2`, `3` |
+| `ascout mcp` | Serve 10 read-only JSON-RPC 2.0 MCP tools on stdio | No | `0`, `2` |
+| `ascout benchmark` | Execute Ascout's offline 5-track `AscoutBench v0.5` regression & scalability suite | Optional (`--record`) | `0`, `1`, `2`, `3` |
 
 ### Understanding Exit Codes
 
@@ -94,7 +95,7 @@ Ascout binds verification to the exact current `HEAD`, working-tree digest, Node
 
 ## 4. Further Reading
 
-- [AGENT_INTEGRATION.md](./AGENT_INTEGRATION.md) — MCP stdio server, 8 read-only tools, host CLI configs (Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Antigravity, Zain).
+- [AGENT_INTEGRATION.md](./AGENT_INTEGRATION.md) — MCP stdio server, 10 read-only tools, host CLI configs (Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Antigravity, Zain).
 - [SANDBOX_QUALIFICATION.md](./SANDBOX_QUALIFICATION.md) — 12-property 3-OS sandbox containment qualification & honest boundary disclosures.
 - [DOGFOODING_QUALIFICATION.md](./DOGFOODING_QUALIFICATION.md) — Cross-language qualification results across 9 real repositories.
 - [WINDOWS_PERFORMANCE.md](./WINDOWS_PERFORMANCE.md) — Windows optimization metrics, `AscoutBench` expansion, and local tool comparison.
