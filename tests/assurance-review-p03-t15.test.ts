@@ -262,6 +262,7 @@ describe("UA-P03-T15 exact-head phase qualification sentinel", () => {
         "  ascout pr-ai-review",
         "  ascout pr-ai-publish <artifact>",
         "  ascout security [--format json|terminal|sarif] [--out <path>] [--max-files <n>] [--shard <i/n>]",
+        "  ascout sbom [--format cyclonedx|json] [--out <path>]",
         "  ascout browser [--config <path>] [--url <origin>] [--allow-remote-origin] [--record] [--format json|terminal]",
         "  ascout runtime [--config <path>] [--allow-changed-command-surface] [--clean-env] [--pass-env NAME]... [--record] [--format json|terminal]",
         "  ascout verify --claims <path> [--record] [--format json|terminal]",
