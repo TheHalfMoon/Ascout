@@ -1980,3 +1980,40 @@ export function worktreeMatchesCommitV1(repositoryRoot: string, sha: string): bo
   }
   return true;
 }
+
+/**
+ * Runs a bounded read-only Git command with binary-trust verification, Windows CWD search
+ * suppression, inherited `GIT_*` sanitization, and config helper neutralization.
+ */
+export function runHardenedGitReadOnlyV1(
+  repositoryRoot: string,
+  argv: readonly string[],
+  options: {
+    readonly maxBuffer?: number;
+    readonly resolveGitExecutable?: (root: string) => string | null;
+  } = {},
+): { readonly status: number | null; readonly stdout: string; readonly truncated: boolean } {
+  const resolveExec = options.resolveGitExecutable ?? trustedGitExecutable;
+  const gitExecutable = resolveExec(repositoryRoot);
+  if (gitExecutable === null) {
+    return { status: null, stdout: "", truncated: false };
+  }
+  const res = withoutCurrentDirectorySearch(() =>
+    spawnSync(gitExecutable, hardenedGitArgs(argv), {
+      cwd: repositoryRoot,
+      env: hardenedGitEnv(),
+      encoding: "utf8",
+      timeout: GIT_METADATA_TIMEOUT_MS,
+      maxBuffer: options.maxBuffer ?? GIT_METADATA_MAX_BUFFER_BYTES,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
+    }),
+  );
+  const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  return {
+    status: res.status,
+    stdout: typeof res.stdout === "string" ? res.stdout : "",
+    truncated: errCode === "ENOBUFS",
+  };
+}
