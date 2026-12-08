@@ -1,3 +1,5 @@
+import { lstatSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { redactLocalPathFromError } from "../../command-functions.js";
 import { canonicalRepositoryRoot } from "../../discovery.js";
 import { writeAtomicSafeRegularFileV1 } from "../../evidence/cas-store.js";
@@ -13,6 +15,44 @@ export interface SbomCommandOptionsV1 {
 export interface SbomCommandIoV1 {
   readonly writeStdout: (text: string) => void;
   readonly writeStderr: (text: string) => void;
+}
+
+function isRestrictedSegment(segment: string): boolean {
+  const normalized = segment.replace(/[. ]+$/u, "").toLowerCase();
+  return normalized === ".ascout" || normalized === ".git";
+}
+
+function resolveSafeSbomOutPathV1(canonicalRoot: string, rawOut: string): string {
+  if (rawOut.length === 0 || rawOut.includes("\0")) {
+    throw new Error("SBOM --out path must be non-empty.");
+  }
+  const candidate = isAbsolute(rawOut) ? resolve(rawOut) : resolve(canonicalRoot, rawOut);
+  const rel = relative(canonicalRoot, candidate);
+  if (rel.length === 0 || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(`SBOM --out path escapes repository root: ${rawOut}`);
+  }
+  const parts = rel.replace(/\\/gu, "/").split("/");
+  if (parts.some((seg) => seg.length === 0 || seg === "." || seg === ".." || isRestrictedSegment(seg))) {
+    throw new Error(`SBOM --out path targets a restricted internal location: ${rawOut}`);
+  }
+  let cur = canonicalRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    cur = resolve(cur, parts[i]!);
+    const st = lstatSync(cur, { bigint: true, throwIfNoEntry: false });
+    if (st === undefined) {
+      break;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`SBOM --out must not traverse a symbolic link: ${rawOut}`);
+    }
+    if (i < parts.length - 1 && !st.isDirectory()) {
+      throw new Error(`SBOM --out parent path is not a directory: ${rawOut}`);
+    }
+    if (i === parts.length - 1 && st.isDirectory()) {
+      throw new Error(`SBOM --out target path is a directory: ${rawOut}`);
+    }
+  }
+  return candidate;
 }
 
 /**
@@ -59,7 +99,7 @@ export function parseSbomCliArgsV1(args: readonly string[]): SbomCommandOptionsV
 
 /**
  * Generates a CycloneDX 1.5 JSON SBOM from repository lockfiles and writes it atomically to
- * `--out <path>` or `stdout`, returning exit code `0` on success or `2` on operational errors.
+ * a contained `--out <path>` or `stdout`, returning exit code `0` on success or `2` on operational errors.
  */
 export function runSbomCommandV1(
   cwd: string,
@@ -70,9 +110,11 @@ export function runSbomCommandV1(
   try {
     const root = canonicalRepositoryRoot(cwd);
     const sbom = generateCycloneDxSbomV1(root, sbomOptions);
-    const jsonText = `${JSON.stringify(sbom, null, 2)}\n`;
+    const serialized = options.format === "json" ? JSON.stringify(sbom) : JSON.stringify(sbom, null, 2);
+    const jsonText = `${serialized}\n`;
     if (options.outPath !== undefined) {
-      writeAtomicSafeRegularFileV1(options.outPath, jsonText);
+      const targetPath = resolveSafeSbomOutPathV1(root, options.outPath);
+      writeAtomicSafeRegularFileV1(targetPath, jsonText);
     } else {
       io.writeStdout(jsonText);
     }

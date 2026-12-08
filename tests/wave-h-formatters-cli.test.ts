@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -65,7 +65,7 @@ function makeEnrichedReport(): CoordinatedReviewReportV3 {
         blast_radius_tier: "LOW",
         path: "src/z.ts",
         line: 10,
-        message: "Advisory <tag> & pipe | test",
+        message: "Advisory <tag> & `pipe` | test\u0007",
         evidence_excerpt: "x",
         remediation: "Consider \"cleanup\" 'here'",
         corroborating_engines: ["ollama:qwen"],
@@ -99,7 +99,7 @@ function makeEnrichedReport(): CoordinatedReviewReportV3 {
         confidence: 0.75,
         verification_state: "STRONGLY_SUPPORTED",
         blast_radius_tier: "LOW",
-        path: "src/b.ts",
+        path: "src/a.ts",
         line: 3,
         message: "Second TAINT001 occurrence",
         evidence_excerpt: "db.query(s);",
@@ -140,13 +140,37 @@ describe("Wave H: Review Formatters v3, CLI ascout sbom & GitHub Actions Templat
         schema_version: 1,
         kind: "validated_advisory_fix",
         advisory_only: true,
+        path: "src/a.ts",
+        target_rule_id: "TAINT001",
+        target_line: 3,
+        verdict: "VERIFIED_FIX",
+        gates: [{ gate: 1, name: "hunk_applicability", status: "PASSED", detail: "ok" }],
+        unified_diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -3,1 +3,1 @@\n-db.query(s);\n+db.query('SELECT 1');",
+        patched_source: "patched-a",
+      },
+      {
+        schema_version: 1,
+        kind: "validated_advisory_fix",
+        advisory_only: true,
         path: "src/api.ts",
         target_rule_id: "TAINT001",
         target_line: 4,
         verdict: "VERIFIED_FIX",
         gates: [{ gate: 1, name: "hunk_applicability", status: "PASSED", detail: "ok" }],
-        unified_diff: "--- a/src/api.ts\n+++ b/src/api.ts\n@@ -4,1 +4,1 @@\n-db.query(sql);\n+db.query('SELECT ?', [id]);",
+        unified_diff: "--- a/src/api.ts\n+++ b/src/api.ts\n@@ -4,1 +4,1 @@\n-db.query(sql);\n+```note\n+db.query('SELECT ?', [id]);",
         patched_source: "patched",
+      },
+      {
+        schema_version: 1,
+        kind: "validated_advisory_fix",
+        advisory_only: true,
+        path: "src/a.ts",
+        target_rule_id: "TAINT001",
+        target_line: 3,
+        verdict: "VERIFIED_FIX",
+        gates: [{ gate: 1, name: "hunk_applicability", status: "PASSED", detail: "ok" }],
+        unified_diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -3,1 +3,1 @@\n-db.query(s);\n+db.query('SELECT 1');",
+        patched_source: "patched-a",
       },
       {
         schema_version: 1,
@@ -168,7 +192,7 @@ describe("Wave H: Review Formatters v3, CLI ascout sbom & GitHub Actions Templat
     const sarif = JSON.parse(renderCoordinatedReviewSarifV3(report, fixes)) as {
       version: string;
       runs: {
-        tool: { driver: { rules: { id: string }[] } };
+        tool: { driver: { rules: { id: string; defaultConfiguration: { level: string } }[] } };
         results: { ruleId: string; level: string; codeFlows?: unknown[]; fixes?: unknown[]; partialFingerprints: { semanticFingerprint: string } }[];
         properties: { ascout_sarif_is_canonical_truth: boolean };
       }[];
@@ -176,6 +200,7 @@ describe("Wave H: Review Formatters v3, CLI ascout sbom & GitHub Actions Templat
     expect(sarif.version).toBe("2.1.0");
     expect(sarif.runs[0]?.properties.ascout_sarif_is_canonical_truth).toBe(false);
     expect(sarif.runs[0]?.tool.driver.rules.map((r) => r.id)).toEqual(["AI-STYLE", "TAINT001"]);
+    expect(sarif.runs[0]?.tool.driver.rules.find((r) => r.id === "TAINT001")?.defaultConfiguration.level).toBe("error");
     const apiRes = sarif.runs[0]!.results.find((r) => r.ruleId === "TAINT001" && r.level === "error")!;
     expect(apiRes.codeFlows).toHaveLength(1);
     expect(apiRes.fixes).toHaveLength(1);
@@ -183,14 +208,18 @@ describe("Wave H: Review Formatters v3, CLI ascout sbom & GitHub Actions Templat
 
     const md = renderCoordinatedReviewMarkdownV3(report, fixes);
     expect(md).toContain("## Ascout Coordinated Review v3");
-    expect(md).toContain("Advisory <tag> & pipe \\| test");
+    expect(md).toContain("Advisory <tag> & 'pipe' \\| test");
+    expect(md).toContain("````diff");
     expect(md).toContain("### Advisory Fix Proposals");
     expect(md).toContain("### Loss Accounting");
+    expect(md.indexOf("src/a.ts")).toBeLessThan(md.indexOf("src/api.ts"));
 
     const junitDirty = renderCoordinatedReviewJunitV3(report);
     expect(junitDirty).toContain('failures="3" skipped="1"');
-    expect(junitDirty).toContain("Advisory &lt;tag&gt; &amp; pipe | test");
+    expect(junitDirty).toContain("Advisory &lt;tag&gt; &amp; `pipe` | test");
+    expect(junitDirty).not.toContain("\u0007");
     expect(junitDirty).toContain("&quot;parameterized&quot; &apos;query&apos;");
+    expect(junitDirty.indexOf("src/a.ts")).toBeLessThan(junitDirty.indexOf("src/api.ts"));
 
     const cleanReport: CoordinatedReviewReportV3 = {
       ...report,
@@ -251,16 +280,44 @@ describe("Wave H: Review Formatters v3, CLI ascout sbom & GitHub Actions Templat
     );
     expect(codeFile).toBe(0);
     expect(existsSync(outPath)).toBe(true);
+    expect(readFileSync(outPath, "utf8")).not.toContain("\n  ");
 
     const outside = realpathSync(mkdtempSync(join(tmpdir(), "ascout-waveh-outside-")));
     roots.push(outside);
+    // Relative --out resolves against target `repo` even when process.cwd() differs
+    process.chdir(outside);
     expect(
       runSbomCommandV1(
         repo,
-        { format: "json", outPath: outside },
+        { format: "cyclonedx", outPath: "rel-out/sbom.cdx.json" },
         { writeStdout: () => undefined, writeStderr: (t) => errs.push(t) },
       ),
-    ).toBe(2);
+    ).toBe(0);
+    expect(existsSync(join(repo, "rel-out", "sbom.cdx.json"))).toBe(true);
+    expect(existsSync(join(outside, "rel-out", "sbom.cdx.json"))).toBe(false);
+
+    // Reject empty, directory, restricted .git, outside-root, non-dir parent, and symlink traversal
+    mkdirSync(join(repo, "subdir"), { recursive: true });
+    symlinkSync(join(repo, "subdir"), join(repo, "link-dir"), process.platform === "win32" ? "junction" : "dir");
+    writeFileSync(join(repo, "regular.txt"), "x", "utf8");
+    for (const badOut of [
+      "",
+      repo,
+      "subdir",
+      join(outside, "escape.json"),
+      ".git/hooks.json",
+      "regular.txt/child.json",
+      "link-dir/out.json",
+    ]) {
+      expect(
+        runSbomCommandV1(
+          repo,
+          { format: "json", outPath: badOut },
+          { writeStdout: () => undefined, writeStderr: (t) => errs.push(t) },
+        ),
+        badOut || "<empty>",
+      ).toBe(2);
+    }
     expect(errs.some((e) => e.includes("ascout sbom:"))).toBe(true);
 
     process.chdir(repo);
@@ -272,11 +329,10 @@ describe("Wave H: Review Formatters v3, CLI ascout sbom & GitHub Actions Templat
     const cliOutPath = join(repo, "cli-sbom.json");
     expect(await runCli(["sbom", "--out", cliOutPath])).toBe(0);
     expect(existsSync(cliOutPath)).toBe(true);
-    expect(await runCli(["sbom", "--out", repo])).toBe(2);
-    expect(cliStderrWrite).toHaveBeenCalled();
+    expect(await runCli(["sbom", "--out", join(outside, "escape.json")])).toBe(2);
+    expect(cliStderrWrite.mock.calls.map((c) => String(c[0])).join("")).toContain("ascout sbom:");
     expect(await runCli(["sbom", "--bad-flag"])).toBe(2);
     expect(cliConsoleErr).toHaveBeenCalled();
-    expect(cliStderrWrite).toBeDefined();
     expect(usageText()).toContain("ascout sbom");
   });
 
@@ -284,8 +340,10 @@ describe("Wave H: Review Formatters v3, CLI ascout sbom & GitHub Actions Templat
     const tplPath = resolve(__dirname, "..", "docs", "ci", "GITHUB_ACTIONS_V06_TEMPLATE.yml");
     const tpl = readFileSync(tplPath, "utf8");
     expect(tpl).toContain("contents: read");
+    expect(tpl).toContain("npm ci --ignore-scripts --no-audit --no-fund");
     expect(tpl).toContain("actions/checkout@11d5960a326750d5838078e36cf38b85af677262");
     expect(tpl).toContain("actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020");
+    expect(tpl).toContain('if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 4 ]');
     expect(tpl).toContain("cli.js sbom");
     expect(tpl).not.toContain("ASCOUT_APP_");
   });

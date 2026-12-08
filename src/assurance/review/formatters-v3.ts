@@ -4,8 +4,24 @@ import type { ValidatedFixProposalV1 } from "./fix-validator.js";
 import type { CoordinatedReviewReportV3 } from "./pipeline.js";
 import type { CalibratedSeverityV3, StructuredReviewFindingV3 } from "./verification-engine.js";
 
+const SEVERITY_RANK: Readonly<Record<CalibratedSeverityV3, number>> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
 function compareUtf8(a: string, b: string): number {
   return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+function sortFindingsV3(findings: readonly StructuredReviewFindingV3[]): StructuredReviewFindingV3[] {
+  return [...findings].sort((a, b) =>
+    compareUtf8(
+      `${a.path}\0${String(a.line).padStart(8, "0")}\0${a.rule_id}\0${a.finding_id}`,
+      `${b.path}\0${String(b.line).padStart(8, "0")}\0${b.rule_id}\0${b.finding_id}`,
+    ),
+  );
 }
 
 function sarifLevel(severity: CalibratedSeverityV3): "error" | "warning" | "note" {
@@ -14,8 +30,12 @@ function sarifLevel(severity: CalibratedSeverityV3): "error" | "warning" | "note
   return "note";
 }
 
+function stripXmlInvalidControls(value: string): string {
+  return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/gu, "");
+}
+
 function escapeXml(value: string): string {
-  return value
+  return stripXmlInvalidControls(value)
     .replace(/&/gu, "&amp;")
     .replace(/</gu, "&lt;")
     .replace(/>/gu, "&gt;")
@@ -23,8 +43,27 @@ function escapeXml(value: string): string {
     .replace(/'/gu, "&apos;");
 }
 
+function escapeMarkdownInlineCode(value: string): string {
+  return escapeTerminalText(value).replace(/`/gu, "'");
+}
+
 function escapeMarkdownCell(value: string): string {
-  return escapeTerminalText(value).replace(/\|/gu, "\\|");
+  return escapeMarkdownInlineCode(value).replace(/\|/gu, "\\|");
+}
+
+function sanitizeMultilineDiffFence(value: string): { readonly fence: string; readonly body: string } {
+  const safeBody = value
+    .split("\n")
+    .map((line) => escapeTerminalText(line.replace(/\r$/u, "")))
+    .join("\n");
+  const matches = safeBody.match(/`+/gu) ?? [];
+  let maxRun = 2;
+  for (const run of matches) {
+    if (run.length > maxRun) {
+      maxRun = run.length;
+    }
+  }
+  return { fence: "`".repeat(maxRun + 1), body: safeBody };
 }
 
 function sarifCodeFlowsForFinding(finding: StructuredReviewFindingV3): unknown[] | undefined {
@@ -94,16 +133,12 @@ export function renderCoordinatedReviewSarifV3(
   report: CoordinatedReviewReportV3,
   fixes: readonly ValidatedFixProposalV1[] = [],
 ): string {
-  const sortedFindings = [...report.findings].sort((a, b) =>
-    compareUtf8(
-      `${a.path}\0${String(a.line).padStart(8, "0")}\0${a.rule_id}\0${a.finding_id}`,
-      `${b.path}\0${String(b.line).padStart(8, "0")}\0${b.rule_id}\0${b.finding_id}`,
-    ),
-  );
+  const sortedFindings = sortFindingsV3(report.findings);
 
   const ruleMap = new Map<string, CalibratedSeverityV3>();
   for (const f of sortedFindings) {
-    if (!ruleMap.has(f.rule_id)) {
+    const existing = ruleMap.get(f.rule_id);
+    if (existing === undefined || SEVERITY_RANK[f.calibrated_severity] > SEVERITY_RANK[existing]) {
       ruleMap.set(f.rule_id, f.calibrated_severity);
     }
   }
@@ -183,6 +218,7 @@ export function renderCoordinatedReviewMarkdownV3(
   report: CoordinatedReviewReportV3,
   fixes: readonly ValidatedFixProposalV1[] = [],
 ): string {
+  const sortedFindings = sortFindingsV3(report.findings);
   const lines: string[] = [
     `## Ascout Coordinated Review v3 — \`${report.outcome}\` (exit ${report.exit_code})`,
     "",
@@ -210,7 +246,7 @@ export function renderCoordinatedReviewMarkdownV3(
     `| REJECTED | ${report.state_counts.REJECTED} |`,
   );
 
-  if (report.findings.length > 0) {
+  if (sortedFindings.length > 0) {
     lines.push(
       "",
       "### Findings",
@@ -218,7 +254,7 @@ export function renderCoordinatedReviewMarkdownV3(
       "| Rule | State | Severity | Location | Message |",
       "| --- | --- | --- | --- | --- |",
     );
-    for (const f of report.findings) {
+    for (const f of sortedFindings) {
       lines.push(
         `| ${escapeMarkdownCell(f.rule_id)} | ${f.verification_state} | ${f.calibrated_severity} (${f.confidence}) | \`${escapeMarkdownCell(f.path)}:${f.line}\` | ${escapeMarkdownCell(f.message)} |`,
       );
@@ -229,12 +265,13 @@ export function renderCoordinatedReviewMarkdownV3(
   if (usableFixes.length > 0) {
     lines.push("", "### Advisory Fix Proposals");
     for (const fix of usableFixes) {
+      const fenced = sanitizeMultilineDiffFence(fix.unified_diff!);
       lines.push(
         "",
-        `- **${escapeTerminalText(fix.target_rule_id)}** at \`${escapeTerminalText(fix.path)}:${fix.target_line}\` (\`${fix.verdict}\`):`,
-        "```diff",
-        fix.unified_diff!,
-        "```",
+        `- **${escapeTerminalText(fix.target_rule_id)}** at \`${escapeMarkdownInlineCode(fix.path)}:${fix.target_line}\` (\`${fix.verdict}\`):`,
+        `${fenced.fence}diff`,
+        fenced.body,
+        fenced.fence,
       );
     }
   }
@@ -242,7 +279,9 @@ export function renderCoordinatedReviewMarkdownV3(
   if (report.loss_accounting.length > 0) {
     lines.push("", `### Loss Accounting (${report.loss_accounting.length} filtered/clustered)`);
     for (const loss of report.loss_accounting) {
-      lines.push(`- \`${loss.reason_code}\` \`${loss.rule_id}\` at \`${loss.path}:${loss.line}\`: ${loss.detail}`);
+      lines.push(
+        `- \`${escapeMarkdownInlineCode(loss.reason_code)}\` \`${escapeMarkdownInlineCode(loss.rule_id)}\` at \`${escapeMarkdownInlineCode(loss.path)}:${loss.line}\`: ${escapeTerminalText(loss.detail)}`,
+      );
     }
   }
 
@@ -253,6 +292,7 @@ export function renderCoordinatedReviewMarkdownV3(
  * Renders deterministic, XML-escaped JUnit XML results from a `CoordinatedReviewReportV3`.
  */
 export function renderCoordinatedReviewJunitV3(report: CoordinatedReviewReportV3): string {
+  const sortedFindings = sortFindingsV3(report.findings);
   const testcases: string[] = [];
   let failures = 0;
   let skipped = 0;
@@ -264,7 +304,7 @@ export function renderCoordinatedReviewJunitV3(report: CoordinatedReviewReportV3
     );
   }
 
-  for (const f of report.findings) {
+  for (const f of sortedFindings) {
     const name = escapeXml(`${f.rule_id} at ${f.path}:${f.line}`);
     const cls = escapeXml(`ascout.review.${f.verification_state.toLowerCase()}`);
     if (f.verification_state === "CONFIRMED" || f.verification_state === "STRONGLY_SUPPORTED") {
