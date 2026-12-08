@@ -3,19 +3,19 @@
   "corpus_version": "0.5.0",
   "kind": "benchmark",
   "ascout_version": "0.4.0",
-  "source_identity": "cb136b30b6d284c07ad44f666e720814fcfc2ac7:ae297cdce22ccb3e5e3974897f9387a3bfb18dc1c8711066dcde68d201796e5d",
+  "source_identity": "c52dc1fb89697257f269eb61da07d11ed9ba0b52:766c252c96d6ef4e04393939f20619748ea22b1349a9f5bcf28506ec7a692e6a",
   "source_drifted": false,
   "outcome": "COMPLETE",
   "exit_code": 0,
   "reason_code": "BENCHMARK_ALL_PASSED",
-  "reason_text": "All 5 deterministic benchmark tracks passed in 25362ms.",
-  "total_duration_ms": 25362,
+  "reason_text": "All 5 deterministic benchmark tracks passed in 155748ms.",
+  "total_duration_ms": 155748,
   "resource_usage": {
-    "peak_rss_mb": 144.9,
-    "heap_used_mb": 15.9,
-    "cpu_user_ms": 2015,
-    "cpu_system_ms": 3125,
-    "scratch_disk_kb": 611.4,
+    "peak_rss_mb": 114.2,
+    "heap_used_mb": 13.6,
+    "cpu_user_ms": 3516,
+    "cpu_system_ms": 8438,
+    "scratch_disk_kb": 610.6,
     "node_version": "v24.19.0",
     "platform": "win32"
   },
@@ -36,7 +36,7 @@
       "fnr": 0,
       "holdout_total": 10,
       "holdout_passed": 10,
-      "duration_ms": 16,
+      "duration_ms": 128,
       "status": "PASS"
     },
     {
@@ -55,7 +55,7 @@
       "fnr": 0,
       "holdout_total": 8,
       "holdout_passed": 8,
-      "duration_ms": 1743,
+      "duration_ms": 11096,
       "status": "PASS"
     },
     {
@@ -74,7 +74,7 @@
       "fnr": 0,
       "holdout_total": 6,
       "holdout_passed": 6,
-      "duration_ms": 350,
+      "duration_ms": 2246,
       "status": "PASS"
     },
     {
@@ -93,7 +93,7 @@
       "fnr": 0,
       "holdout_total": 7,
       "holdout_passed": 7,
-      "duration_ms": 9228,
+      "duration_ms": 47597,
       "status": "PASS"
     },
     {
@@ -112,7 +112,7 @@
       "fnr": 0,
       "holdout_total": 5,
       "holdout_passed": 5,
-      "duration_ms": 2244,
+      "duration_ms": 16297,
       "status": "PASS"
     }
   ],
@@ -120,8 +120,8 @@
     "files_generated": 160,
     "shard_count": 2,
     "scanned_total": 160,
-    "duration_ms": 1333,
-    "files_per_sec": 120,
+    "duration_ms": 8594,
+    "files_per_sec": 18.6,
     "deterministic_match": true
   },
   "limitations": [

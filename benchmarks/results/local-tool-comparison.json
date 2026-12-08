@@ -7,7 +7,7 @@
     "ascout_security": {
       "available": true,
       "exit_code": 1,
-      "duration_ms": 19471,
+      "duration_ms": 16741,
       "finding_count": 8,
       "rule_ids": [
         "SEC014",
@@ -22,7 +22,7 @@
     "ascout_review": {
       "available": true,
       "exit_code": 1,
-      "duration_ms": 24883,
+      "duration_ms": 18514,
       "finding_count": 3,
       "rule_ids": [
         "REV002",
@@ -33,7 +33,7 @@
     "ascout_verify": {
       "available": true,
       "exit_code": 4,
-      "duration_ms": 22020,
+      "duration_ms": 17705,
       "verdict": "PARTIALLY_VERIFIED",
       "predicate_count": 2
     },
@@ -42,7 +42,7 @@
       "available": true,
       "status": "DIAGNOSTICS",
       "exit_code": 2,
-      "duration_ms": 12619,
+      "duration_ms": 9721,
       "type_error_count": 3
     },
     "npm_audit": {
@@ -50,14 +50,15 @@
       "available": true,
       "status": "parsed",
       "exit_code": 0,
-      "duration_ms": 15231
+      "duration_ms": 12810,
+      "vulnerability_count": 0
     },
     "ocr": {
       "tool": "ocr",
       "available": true,
       "status": "PREVIEW_OK",
       "exit_code": 0,
-      "duration_ms": 5758,
+      "duration_ms": 5948,
       "reviewable_count": 5
     },
     "gitleaks": {
@@ -70,7 +71,7 @@
       "available": true,
       "version": "0.21.1",
       "status": "AVAILABLE",
-      "duration_ms": 11972
+      "duration_ms": 11260
     }
   }
 }
