@@ -1,21 +1,29 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { runDeterministicReviewV2, type DeterministicReviewInputV2 } from "../assurance/review/deterministic-review.js";
 import { runSecurityAuditV1 } from "../assurance/security/audit-engine.js";
 import type { SecurityAuditFindingV1 } from "../assurance/security/audit-rules.js";
-import { hasSourceDriftedV1, verifyClaimsV1 } from "../assurance/verify/claim-verifier.js";
+import {
+  hasSourceDriftedV1,
+  verifyClaimsV1,
+  type ClaimPredicateKindV1,
+} from "../assurance/verify/claim-verifier.js";
 import { composeSourceState } from "../check.js";
 import { canonicalRepositoryRoot } from "../discovery.js";
 import { casObjectPathV1, getCasObjectV1, sha256HexV1 } from "../evidence/cas-store.js";
 import {
+  attestEvidenceV1,
   listEvidenceManifestsV1,
   recordEvidenceV1,
+  verifyEvidenceAttestationV1,
   verifyEvidenceV1,
   type EvidenceSourceIdentityV1,
 } from "../evidence/manifest.js";
+import type { DsseEnvelopeV1, TrustedVerificationKeyV1 } from "../evidence/provenance.js";
+import { generateEd25519KeyPairV1 } from "../evidence/provenance.js";
 import { refuseUnsupportedRepository } from "../git.js";
 import { evaluateReleaseReadinessV1 } from "../quality/release-command.js";
 import type { SourceStateV1 } from "../receipt/model.js";
@@ -41,6 +49,8 @@ export interface BenchmarkTrackMetricsV1 {
   readonly tn: number;
   readonly precision: number;
   readonly recall: number;
+  readonly tpr: number;
+  readonly f1: number;
   readonly fpr: number;
   readonly fnr: number;
   readonly holdout_total: number;
@@ -49,8 +59,25 @@ export interface BenchmarkTrackMetricsV1 {
   readonly status: "PASS" | "FAIL";
 }
 
+export interface BenchmarkScalabilityMetricsV1 {
+  readonly files_generated: number;
+  readonly shard_count: number;
+  readonly scanned_total: number;
+  readonly duration_ms: number;
+  readonly files_per_sec: number;
+  readonly deterministic_match: boolean;
+}
+
+export interface BenchmarkReportExtrasV1 {
+  readonly cpuUserMs?: number;
+  readonly cpuSystemMs?: number;
+  readonly scratchDiskKb?: number;
+  readonly scalability?: BenchmarkScalabilityMetricsV1;
+}
+
 export interface BenchmarkSuiteReportV1 {
   readonly schema_version: typeof BENCHMARK_REPORT_SCHEMA_VERSION;
+  readonly corpus_version: "0.5.0";
   readonly kind: "benchmark";
   readonly ascout_version: string;
   readonly source_identity: string;
@@ -62,10 +89,15 @@ export interface BenchmarkSuiteReportV1 {
   readonly total_duration_ms: number;
   readonly resource_usage: Readonly<{
     readonly peak_rss_mb: number;
+    readonly heap_used_mb: number;
+    readonly cpu_user_ms: number;
+    readonly cpu_system_ms: number;
+    readonly scratch_disk_kb: number;
     readonly node_version: string;
     readonly platform: NodeJS.Platform;
   }>;
   readonly tracks: readonly BenchmarkTrackMetricsV1[];
+  readonly scalability?: BenchmarkScalabilityMetricsV1;
   readonly limitations: readonly string[];
   readonly evidence_id?: string;
 }
@@ -147,6 +179,9 @@ export function computeBenchmarkTrackMetricsV1(
   }
   const precision = tp + fp === 0 ? 1 : Number((tp / (tp + fp)).toFixed(4));
   const recall = tp + fn === 0 ? 1 : Number((tp / (tp + fn)).toFixed(4));
+  const tpr = recall;
+  const f1Denominator = 2 * tp + fp + fn;
+  const f1 = f1Denominator === 0 ? 0 : Number(((2 * tp) / f1Denominator).toFixed(4));
   const fpr = fp + tn === 0 ? 0 : Number((fp / (fp + tn)).toFixed(4));
   const fnr = tp + fn === 0 ? 0 : Number((fn / (tp + fn)).toFixed(4));
   const casesPassed = tp + tn;
@@ -160,6 +195,8 @@ export function computeBenchmarkTrackMetricsV1(
     tn,
     precision,
     recall,
+    tpr,
+    f1,
     fpr,
     fnr,
     holdout_total: holdoutTotal,
@@ -177,6 +214,7 @@ export function assembleBenchmarkReportV1(
   sourceIdentity: string,
   drifted: boolean,
   totalDurationMs: number,
+  extras: BenchmarkReportExtrasV1 = {},
 ): BenchmarkSuiteReportV1 {
   const limitations = [
     "Evaluated on seeded local synthetic corpora (including labeled holdout fixtures); measures deterministic engine regression fidelity rather than open-world recall or human review equivalence.",
@@ -184,6 +222,10 @@ export function assembleBenchmarkReportV1(
   ];
   const resourceUsage = {
     peak_rss_mb: Number((process.resourceUsage().maxRSS / 1024).toFixed(1)),
+    heap_used_mb: Number((process.memoryUsage().heapUsed / (1024 * 1024)).toFixed(1)),
+    cpu_user_ms: extras.cpuUserMs ?? 0,
+    cpu_system_ms: extras.cpuSystemMs ?? 0,
+    scratch_disk_kb: extras.scratchDiskKb ?? 0,
     node_version: process.version,
     platform: process.platform,
   };
@@ -191,6 +233,7 @@ export function assembleBenchmarkReportV1(
   if (drifted) {
     return {
       schema_version: BENCHMARK_REPORT_SCHEMA_VERSION,
+      corpus_version: "0.5.0",
       kind: "benchmark",
       ascout_version: ASCOUT_PACKAGE_VERSION,
       source_identity: sourceIdentity,
@@ -210,6 +253,7 @@ export function assembleBenchmarkReportV1(
   const passedTracks = tracks.filter((t) => t.status === "PASS").length;
   return {
     schema_version: BENCHMARK_REPORT_SCHEMA_VERSION,
+    corpus_version: "0.5.0",
     kind: "benchmark",
     ascout_version: ASCOUT_PACKAGE_VERSION,
     source_identity: sourceIdentity,
@@ -223,6 +267,7 @@ export function assembleBenchmarkReportV1(
     total_duration_ms: totalDurationMs,
     resource_usage: resourceUsage,
     tracks,
+    ...(extras.scalability === undefined ? {} : { scalability: extras.scalability }),
     limitations,
   };
 }
@@ -272,6 +317,24 @@ function evaluateReviewTrackV1(): BenchmarkTrackMetricsV1 {
       content: '// danger_accept_invalid_certs(true) in comment\npub fn label() -> &\'static str { "std::mem::transmute" }\n',
       holdout: true,
     },
+    {
+      id: "bench-clean-js-test",
+      path: "tests/math.test.ts",
+      content: `import { expect, it } from "${["vi", "test"].join("")}";\nit("adds two numbers", () => {\n  const out = 1 + 2;\n  expect(out).toBe(3);\n});\n`,
+      holdout: true,
+    },
+    {
+      id: "bench-clean-py-test",
+      path: "tests/test_math.py",
+      content: "def test_add():\n    out = 1 + 2\n    assert out == 3\n",
+      holdout: true,
+    },
+    {
+      id: "bench-clean-go",
+      path: "pkg/add.go",
+      content: "package main\nfunc Add(a int, b int) int { return a + b }\n",
+      holdout: true,
+    },
   ];
 
   const positiveCases: readonly {
@@ -298,6 +361,15 @@ function evaluateReviewTrackV1(): BenchmarkTrackMetricsV1 {
     { id: "rev-010-ts", path: "src/io.ts", content: `import { ${rfSync} } from "node:fs";\nexport const read = (req: any) => ${rfSync}(req.query.file);\n`, expectedRule: "REV010" },
     { id: "rev-011-ts", path: "src/race.ts", content: `import { existsSync, ${rfSync} } from "node:fs";\nexport function r(p: string) {\n  if (existsSync(p))\n  return ${rfSync}(p);\n}\n`, expectedRule: "REV011" },
     { id: "rev-012-rs", path: "src/cast.rs", content: `pub fn cast(x: u32) -> f32 { ${transmuteCall}(x) }\n`, expectedRule: "REV012", holdout: true },
+    { id: "rev-013-js-taut", path: "tests/taut.test.ts", content: 'it("taut", () => {\n  expect(true).toBe(true);\n});\n', expectedRule: "REV013" },
+    { id: "rev-013-js-noassert", path: "tests/noassert.test.ts", content: 'it("runs", () => {\n  const x = 1;\n  void x;\n});\n', expectedRule: "REV013", holdout: true },
+    { id: "rev-013-py-empty", path: "tests/test_empty.py", content: "def test_empty():\n    pass\n", expectedRule: "REV013", holdout: true },
+    { id: "rev-014-js-skip", path: "tests/skip.test.ts", content: 'it.skip("deferred", () => {\n  expect(1 + 2).toBe(3);\n});\n', expectedRule: "REV014" },
+    { id: "rev-014-rs-ignore", path: "tests/lib_test.rs", content: "#[test]\n#[ignore]\nfn later() {\n  assert_eq!(1 + 1, 2);\n}\n", expectedRule: "REV014", holdout: true },
+    { id: "rev-015-stub", path: "src/stub.ts", content: `export function pay() { throw new Error("${["stub", "not", "implemented"].join(" ")}"); }\n`, expectedRule: "REV015" },
+    { id: "rev-016-suppress", path: "src/sup.ts", content: `export const x = 1; // ${["@ts", "-ignore"].join("")}\n`, expectedRule: "REV016" },
+    { id: "rev-017-bench", path: "benchmarks/fake.bench.ts", content: `export const stats = { ${["latency", "_ms"].join("")}: 12 };\n`, expectedRule: "REV017" },
+    { id: "rev-018-bidi", path: "src/bidi.ts", content: `export const label = "${String.fromCharCode(0x202e)}safe";\n`, expectedRule: "REV018" },
   ];
 
   const observations: BenchmarkObservationV1[] = [
@@ -336,12 +408,23 @@ function collectFindingList(out: Awaited<ReturnType<typeof runSecurityAuditV1>>)
     .flatMap((r) => r.report.findings);
 }
 
+function hasFindingWithPathSuffixV1(
+  findings: readonly SecurityAuditFindingV1[],
+  suffix: string,
+): boolean {
+  return findings.some((f) => f.path.endsWith(suffix));
+}
+
 async function evaluateSecurityTrackV1(
   scratchRoot: string,
   templateDir: string,
+  templateState: SourceStateV1,
 ): Promise<BenchmarkTrackMetricsV1> {
   const started = Date.now();
   const observations: BenchmarkObservationV1[] = [];
+  const staticSecDeps = {
+    readSource: () => ({ head_sha: templateState.head_sha, tree_digest: templateState.tree_digest }),
+  };
 
   // 1. Clean + hard-negative corpus (Python usedforsecurity=False + Rust comment stripping)
   const cleanRepo = join(scratchRoot, "sec-clean");
@@ -358,7 +441,7 @@ async function evaluateSecurityTrackV1(
     `// ${["md5::", "compute"].join("")}(b"comment")\npub fn add(a: i32, b: i32) -> i32 { a + b }\n`,
     "utf8",
   );
-  const cleanOut = await runSecurityAuditV1(cleanRepo, { gitleaksPath: null });
+  const cleanOut = await runSecurityAuditV1(cleanRepo, { gitleaksPath: null, deps: staticSecDeps });
   const cleanFindings = collectFindingList(cleanOut);
   const cleanRules = collectFindingRuleIds(cleanOut);
   observations.push(
@@ -413,7 +496,7 @@ async function evaluateSecurityTrackV1(
     "utf8",
   );
   writeFileSync(join(coreRepo, "Dockerfile"), "FROM node:22\nCMD [\"node\", \"index.js\"]\n", "utf8");
-  const coreRules = collectFindingRuleIds(await runSecurityAuditV1(coreRepo, { gitleaksPath: null }));
+  const coreRules = collectFindingRuleIds(await runSecurityAuditV1(coreRepo, { gitleaksPath: null, deps: staticSecDeps }));
   for (const ruleId of ["SEC001", "SEC004", "SEC005", "SEC006", "SEC007", "SEC008", "SEC010", "SEC011", "SEC012"]) {
     observations.push({ expectedPositive: true, actualPositive: coreRules.has(ruleId) });
   }
@@ -449,7 +532,7 @@ async function evaluateSecurityTrackV1(
     `pub fn client(b: Req) -> Req { b.${["danger_accept_", "invalid_certs"].join("")}(true) }\n`,
     "utf8",
   );
-  const v04Out = await runSecurityAuditV1(v04Repo, { gitleaksPath: null });
+  const v04Out = await runSecurityAuditV1(v04Repo, { gitleaksPath: null, deps: staticSecDeps });
   const v04Rules = collectFindingRuleIds(v04Out);
   const v04Findings = collectFindingList(v04Out);
   for (const ruleId of ["SEC014", "SEC015", "SEC016", "SEC017", "SEC018", "SEC019", "SEC020"]) {
@@ -471,10 +554,106 @@ async function evaluateSecurityTrackV1(
     "utf8",
   );
   writeFileSync(join(holdoutRepo, "src", "clean.ts"), "export const version = 4;\n", "utf8");
-  const holdoutFindings = collectFindingList(await runSecurityAuditV1(holdoutRepo, { gitleaksPath: null }));
+  const holdoutFindings = collectFindingList(await runSecurityAuditV1(holdoutRepo, { gitleaksPath: null, deps: staticSecDeps }));
   observations.push(
     { expectedPositive: true, actualPositive: holdoutFindings.some((f) => f.rule_id === "SEC013"), holdout: true },
     { expectedPositive: false, actualPositive: holdoutFindings.some((f) => f.path.endsWith("clean.ts")), holdout: true },
+  );
+
+  // 5. Wave 1 / v0.5 security holdout & rule coverage (SEC021..SEC023 + clean workflow/Dockerfile/Cargo.lock)
+  const cleanV05Repo = join(scratchRoot, "sec-clean-v05");
+  cloneGitRepoFixture(templateDir, cleanV05Repo);
+  mkdirSync(join(cleanV05Repo, ".github", "workflows"), { recursive: true });
+  writeFileSync(
+    join(cleanV05Repo, ".github", "workflows", "verify.yml"),
+    [
+      "on: pull_request",
+      "permissions:",
+      "  contents: read",
+      "jobs:",
+      "  ci:",
+      "    runs-on: ubuntu-24.04",
+      "    steps:",
+      "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(
+    join(cleanV05Repo, "Dockerfile"),
+    'FROM node:22.14.0-alpine\nUSER node\nCMD ["node", "index.js"]\n',
+    "utf8",
+  );
+  writeFileSync(
+    join(cleanV05Repo, "Cargo.lock"),
+    [
+      "[[package]]",
+      'name = "serde"',
+      'version = "1.0.210"',
+      'source = "registry+https://github.com/rust-lang/crates.io-index"',
+      'checksum = "0000000000000000000000000000000000000000000000000000000000000000"',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const cleanV05Findings = collectFindingList(await runSecurityAuditV1(cleanV05Repo, { gitleaksPath: null, deps: staticSecDeps }));
+  observations.push(
+    { expectedPositive: false, actualPositive: hasFindingWithPathSuffixV1(cleanV05Findings, "verify.yml"), holdout: true },
+    { expectedPositive: false, actualPositive: hasFindingWithPathSuffixV1(cleanV05Findings, "Dockerfile"), holdout: true },
+    { expectedPositive: false, actualPositive: hasFindingWithPathSuffixV1(cleanV05Findings, "Cargo.lock"), holdout: true },
+  );
+
+  const vulnV05Repo = join(scratchRoot, "sec-vuln-v05");
+  cloneGitRepoFixture(templateDir, vulnV05Repo);
+  mkdirSync(join(vulnV05Repo, "src"), { recursive: true });
+  mkdirSync(join(vulnV05Repo, ".github", "workflows"), { recursive: true });
+  writeFileSync(
+    join(vulnV05Repo, "src", "bidi.ts"),
+    `export const role = "${String.fromCharCode(0x202e)}admin";\n`,
+    "utf8",
+  );
+  writeFileSync(
+    join(vulnV05Repo, ".github", "workflows", "ci.yml"),
+    [
+      "on: pull_request",
+      "jobs:",
+      "  build:",
+      "    runs-on: ubuntu-24.04",
+      "    steps:",
+      "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(
+    join(vulnV05Repo, "Dockerfile"),
+    'FROM node:latest\nUSER node\nCMD ["node", "index.js"]\n',
+    "utf8",
+  );
+  writeFileSync(
+    join(vulnV05Repo, "Cargo.lock"),
+    [
+      "[[package]]",
+      'name = "time"',
+      'version = "0.2.10"',
+      'source = "registry+https://github.com/rust-lang/crates.io-index"',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const vulnV05Findings = collectFindingList(await runSecurityAuditV1(vulnV05Repo, { gitleaksPath: null, deps: staticSecDeps }));
+  observations.push(
+    { expectedPositive: true, actualPositive: vulnV05Findings.some((f) => f.rule_id === "SEC021") },
+    {
+      expectedPositive: true,
+      actualPositive: vulnV05Findings.some((f) => f.rule_id === "SEC022" && f.path.endsWith("ci.yml")),
+    },
+    {
+      expectedPositive: true,
+      actualPositive: vulnV05Findings.some((f) => f.rule_id === "SEC022") && hasFindingWithPathSuffixV1(vulnV05Findings, "Dockerfile"),
+      holdout: true,
+    },
+    { expectedPositive: true, actualPositive: vulnV05Findings.some((f) => f.rule_id === "SEC023") },
   );
 
   return computeBenchmarkTrackMetricsV1("security", observations, Date.now() - started);
@@ -584,6 +763,40 @@ async function evaluateEvidenceTrackV1(
     sha256HexV1(origBytes) === second.payload_sha256,
   ];
 
+  // Wave 1 cryptographic DSSE / in-toto / SLSA / Sigstore v0.3 provenance verification
+  const kp = generateEd25519KeyPairV1();
+  const kpOther = generateEd25519KeyPairV1();
+  const trustedKeys: readonly TrustedVerificationKeyV1[] = [
+    { keyId: kp.keyId, publicKeyPem: kp.publicKeyPem, trustTier: "LOCAL_PINNED_KEY" },
+  ];
+  const otherKeys: readonly TrustedVerificationKeyV1[] = [
+    { keyId: kpOther.keyId, publicKeyPem: kpOther.publicKeyPem, trustTier: "LOCAL_PINNED_KEY" },
+  ];
+  const dsseAtt = await attestEvidenceV1(evRepo, third.evidence_id, {
+    privateKeyPem: kp.privateKeyPem,
+    keyTrustTier: "LOCAL_PINNED_KEY",
+    nonce: "bench-nonce-1",
+  });
+  const dsseOk = verifyEvidenceAttestationV1(evRepo, third.evidence_id, dsseAtt.attestation, trustedKeys, {
+    expectedNonce: "bench-nonce-1",
+  });
+  const sigstoreAtt = await attestEvidenceV1(evRepo, fourth.evidence_id, {
+    privateKeyPem: kp.privateKeyPem,
+    keyTrustTier: "LOCAL_PINNED_KEY",
+    format: "sigstore-bundle",
+    statementKind: "slsa",
+  });
+  const sigstoreOk = verifyEvidenceAttestationV1(evRepo, fourth.evidence_id, sigstoreAtt.attestation, trustedKeys);
+  const tamperedDsse: DsseEnvelopeV1 = {
+    ...(dsseAtt.attestation as DsseEnvelopeV1),
+    payload: Buffer.from('{"_type":"tampered"}', "utf8").toString("base64"),
+  };
+  const tamperedDsseVerify = verifyEvidenceAttestationV1(evRepo, third.evidence_id, tamperedDsse, trustedKeys);
+  const wrongKeyVerify = verifyEvidenceAttestationV1(evRepo, third.evidence_id, dsseAtt.attestation, otherKeys);
+  const nonceMismatchVerify = verifyEvidenceAttestationV1(evRepo, third.evidence_id, dsseAtt.attestation, trustedKeys, {
+    expectedNonce: "wrong-nonce",
+  });
+
   return computeBenchmarkTrackMetricsV1(
     "evidence_integrity",
     [
@@ -603,6 +816,11 @@ async function evaluateEvidenceTrackV1(
         holdout: true,
       },
       { expectedPositive: true, actualPositive: missingCasVerify.status !== "CONTENT_INTEGRITY_VERIFIED", holdout: true },
+      { expectedPositive: false, actualPositive: !dsseOk.verified || dsseOk.trust_tier !== "LOCAL_PINNED_KEY" },
+      { expectedPositive: false, actualPositive: !sigstoreOk.verified, holdout: true },
+      { expectedPositive: true, actualPositive: !tamperedDsseVerify.verified, holdout: true },
+      { expectedPositive: true, actualPositive: !wrongKeyVerify.verified, holdout: true },
+      { expectedPositive: true, actualPositive: !nonceMismatchVerify.verified, holdout: true },
     ],
     Date.now() - started,
   );
@@ -640,36 +858,21 @@ async function evaluateClaimVerifyTrackV1(
     skipLock: true,
     created_at: "2026-01-01T00:00:01.000Z",
   });
-  const okRep = await verifyClaimsV1(
+  const validRep = await verifyClaimsV1(
     repo,
-    "ok.json",
+    "valid.json",
     {
       version: 1,
       claims: [
         { id: "c1", kind: "files_changed", paths: ["changed.ts"] },
         { id: "c2", kind: "tests_passed" },
+        { id: "c3", kind: "build_succeeded" },
+        { id: "c4", kind: "artifact_matches_manifest", artifact_path: "changed.ts", expected_sha256: artSha },
       ],
     },
     { readSourceState: readClaimState },
   );
-  const buildRep = await verifyClaimsV1(
-    repo,
-    "build.json",
-    {
-      version: 1,
-      claims: [{ id: "c1", kind: "build_succeeded" }],
-    },
-    { readSourceState: readClaimState },
-  );
-  const artRep = await verifyClaimsV1(
-    repo,
-    "art.json",
-    {
-      version: 1,
-      claims: [{ id: "c1", kind: "artifact_matches_manifest", artifact_path: "changed.ts", expected_sha256: artSha }],
-    },
-    { readSourceState: readClaimState },
-  );
+  const validById = new Map(validRep.predicates.map((p) => [p.id, p.classification]));
   const mismatchHeadRep = await verifyClaimsV1(
     repo,
     "head-mismatch.json",
@@ -773,12 +976,49 @@ async function evaluateClaimVerifyTrackV1(
     { readSourceState: readClaimState },
   );
 
+  // Wave 1 / v0.5 extended predicate + 6-state classification cases
+  const claimV05Repo = join(scratchRoot, "claim-v05");
+  cloneGitRepoFixture(templateDir, claimV05Repo);
+  unlinkSync(join(claimV05Repo, "README.md"));
+  writeFileSync(join(claimV05Repo, "added.ts"), "export const added = 1;\n", "utf8");
+  const v05State = composeSourceState(claimV05Repo);
+  const v05EvSource = toEvidenceSourceV1(v05State);
+  await recordEvidenceV1(claimV05Repo, {
+    kind: "check",
+    verdict: "PASS",
+    exit_code: 0,
+    summary: "v05 check pass",
+    payload: { tasks: [{ task_id: "test", status: "PASS" }] },
+    source: v05EvSource,
+    skipLock: true,
+  });
+  const v05Rep = await verifyClaimsV1(
+    claimV05Repo,
+    "v05-claims.json",
+    {
+      version: 1,
+      strict_kinds: false,
+      claims: [
+        { id: "git-ok", kind: "git_commit_verified", commit_sha: v05State.head_sha },
+        { id: "git-bad", kind: "git_commit_verified", commit_sha: "0".repeat(40) },
+        { id: "add-ok", kind: "files_created", paths: ["added.ts"] },
+        { id: "add-bad", kind: "files_created", paths: ["never-created.ts"] },
+        { id: "del-ok", kind: "files_deleted", paths: ["README.md"] },
+        { id: "unsup", kind: "synthetic_unmapped_kind" as ClaimPredicateKindV1 },
+        { id: "insuff", kind: "runtime_healthy" },
+        { id: "stale", kind: "tests_passed", expected_head_sha: "b".repeat(40) },
+      ],
+    },
+    { allowUnsupportedClaims: true, readSourceState: () => v05State },
+  );
+  const v05ById = new Map(v05Rep.predicates.map((p) => [p.id, p.classification]));
+
   return computeBenchmarkTrackMetricsV1(
     "claim_verify",
     [
-      { expectedPositive: false, actualPositive: okRep.verdict !== "VERIFIED" },
-      { expectedPositive: false, actualPositive: buildRep.verdict !== "VERIFIED" },
-      { expectedPositive: false, actualPositive: artRep.verdict !== "VERIFIED" },
+      { expectedPositive: false, actualPositive: validRep.verdict !== "VERIFIED" },
+      { expectedPositive: false, actualPositive: validById.get("c3") !== "VERIFIED" },
+      { expectedPositive: false, actualPositive: validById.get("c4") !== "VERIFIED" },
       {
         expectedPositive: true,
         actualPositive: [refutedRep.verdict === "REFUTED", refutedRep.contradicting_evidence_refs.length > 0].every(Boolean),
@@ -796,6 +1036,14 @@ async function evaluateClaimVerifyTrackV1(
       },
       { expectedPositive: true, actualPositive: mismatchHeadRep.verdict !== "VERIFIED", holdout: true },
       { expectedPositive: false, actualPositive: fixedRep.verdict !== "VERIFIED", holdout: true },
+      { expectedPositive: false, actualPositive: v05ById.get("git-ok") !== "VERIFIED" },
+      { expectedPositive: true, actualPositive: v05ById.get("git-bad") === "REFUTED" },
+      { expectedPositive: false, actualPositive: v05ById.get("add-ok") !== "VERIFIED" },
+      { expectedPositive: true, actualPositive: v05ById.get("add-bad") === "REFUTED", holdout: true },
+      { expectedPositive: false, actualPositive: v05ById.get("del-ok") !== "VERIFIED", holdout: true },
+      { expectedPositive: true, actualPositive: v05ById.get("unsup") === "UNSUPPORTED_CLAIM", holdout: true },
+      { expectedPositive: true, actualPositive: v05ById.get("insuff") === "INSUFFICIENT_EVIDENCE" },
+      { expectedPositive: true, actualPositive: v05ById.get("stale") === "STALE_EVIDENCE", holdout: true },
     ],
     Date.now() - started,
   );
@@ -858,6 +1106,25 @@ async function evaluateReleaseTrackV1(
     readSourceState: () => ({ ...templateState, head_sha: "b".repeat(40) }),
   });
 
+  // Holdout 4: passing optional browser + verify domains preserves READY
+  const optOkRepo = join(scratchRoot, "rel-opt-ok");
+  cloneGitRepoFixture(templateDir, optOkRepo);
+  await recordEvidenceV1(optOkRepo, { kind: "check", verdict: "PASS", exit_code: 0, summary: "check pass", payload: { ok: true }, source: templateEvSource, skipLock: true });
+  await recordEvidenceV1(optOkRepo, { kind: "review", verdict: "COMPLETE", exit_code: 0, summary: "review pass", payload: { ok: true }, source: templateEvSource, skipLock: true });
+  await recordEvidenceV1(optOkRepo, { kind: "security", verdict: "PASS", exit_code: 0, summary: "sec pass", payload: { ok: true }, source: templateEvSource, skipLock: true });
+  await recordEvidenceV1(optOkRepo, { kind: "browser", verdict: "PASS", exit_code: 0, summary: "browser pass", payload: { ok: true }, source: templateEvSource, skipLock: true });
+  await recordEvidenceV1(optOkRepo, { kind: "verify", verdict: "VERIFIED", exit_code: 0, summary: "claims verified", payload: { ok: true }, source: templateEvSource, skipLock: true });
+  const optOkRes = await evaluateReleaseReadinessV1(optOkRepo, { record: false, readSourceState: readTemplateState });
+
+  // Holdout 5: failing optional verify domain blocks release
+  const optVerifyFailRepo = join(scratchRoot, "rel-opt-verify-fail");
+  cloneGitRepoFixture(templateDir, optVerifyFailRepo);
+  await recordEvidenceV1(optVerifyFailRepo, { kind: "check", verdict: "PASS", exit_code: 0, summary: "check pass", payload: { ok: true }, source: templateEvSource, skipLock: true });
+  await recordEvidenceV1(optVerifyFailRepo, { kind: "review", verdict: "COMPLETE", exit_code: 0, summary: "review pass", payload: { ok: true }, source: templateEvSource, skipLock: true });
+  await recordEvidenceV1(optVerifyFailRepo, { kind: "security", verdict: "PASS", exit_code: 0, summary: "sec pass", payload: { ok: true }, source: templateEvSource, skipLock: true });
+  await recordEvidenceV1(optVerifyFailRepo, { kind: "verify", verdict: "REFUTED", exit_code: 1, summary: "claim refuted", payload: { ok: false }, source: templateEvSource, skipLock: true });
+  const optVerifyFailRes = await evaluateReleaseReadinessV1(optVerifyFailRepo, { record: false, readSourceState: readTemplateState });
+
   return computeBenchmarkTrackMetricsV1(
     "release_readiness",
     [
@@ -867,9 +1134,93 @@ async function evaluateReleaseTrackV1(
       { expectedPositive: true, actualPositive: optFailRes.verdict === "BLOCKED", holdout: true },
       { expectedPositive: true, actualPositive: tamperRes.verdict === "BLOCKED", holdout: true },
       { expectedPositive: true, actualPositive: staleRes.verdict === "INCOMPLETE", holdout: true },
+      { expectedPositive: false, actualPositive: optOkRes.verdict !== "READY", holdout: true },
+      { expectedPositive: true, actualPositive: optVerifyFailRes.verdict === "BLOCKED", holdout: true },
     ],
     Date.now() - started,
   );
+}
+
+function collectDirectorySizeKbV1(rootDir: string): number {
+  let totalBytes = 0;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else {
+        totalBytes += statSync(full).size;
+      }
+    }
+  }
+  return Number((totalBytes / 1024).toFixed(1));
+}
+
+export function extractScannedCountV1(
+  out: Awaited<ReturnType<typeof runSecurityAuditV1>>,
+  label: string,
+): number {
+  if (out.kind !== "report") {
+    throw new Error(`Scalability audit (${label}) failed to produce a report (kind=${out.kind}).`);
+  }
+  return out.report.coverage.scanned_file_count;
+}
+
+async function evaluateScalabilityV1(
+  scratchRoot: string,
+  templateDir: string,
+  templateState: SourceStateV1,
+): Promise<BenchmarkScalabilityMetricsV1> {
+  const started = Date.now();
+  const scaleRepo = join(scratchRoot, "scalability-repo");
+  cloneGitRepoFixture(templateDir, scaleRepo);
+  mkdirSync(join(scaleRepo, "packages", "ts"), { recursive: true });
+  mkdirSync(join(scaleRepo, "packages", "py"), { recursive: true });
+  mkdirSync(join(scaleRepo, "packages", "rs"), { recursive: true });
+
+  const filesGenerated = 160;
+  for (let i = 0; i < 120; i += 1) {
+    writeFileSync(join(scaleRepo, "packages", "ts", `mod-${i}.ts`), `export const v${i} = ${i};\n`, "utf8");
+  }
+  for (let i = 0; i < 20; i += 1) {
+    writeFileSync(join(scaleRepo, "packages", "py", `mod_${i}.py`), `def fn_${i}(x):\n    return x + ${i}\n`, "utf8");
+  }
+  for (let i = 0; i < 20; i += 1) {
+    writeFileSync(join(scaleRepo, "packages", "rs", `mod_${i}.rs`), `pub fn fn_${i}(x: i32) -> i32 { x + ${i} }\n`, "utf8");
+  }
+
+  const staticSecDeps = {
+    readSource: () => ({ head_sha: templateState.head_sha, tree_digest: templateState.tree_digest }),
+  };
+  const s1Out = await runSecurityAuditV1(scaleRepo, {
+    gitleaksPath: null,
+    maxFiles: 500,
+    shard: { index: 1, total: 2 },
+    deps: staticSecDeps,
+  });
+  const s2Out = await runSecurityAuditV1(scaleRepo, {
+    gitleaksPath: null,
+    maxFiles: 500,
+    shard: { index: 2, total: 2 },
+    deps: staticSecDeps,
+  });
+  const fullOut = await runSecurityAuditV1(scaleRepo, { gitleaksPath: null, maxFiles: 500, deps: staticSecDeps });
+  const s1Count = extractScannedCountV1(s1Out, "shard-1");
+  const s2Count = extractScannedCountV1(s2Out, "shard-2");
+  const scannedTotal = extractScannedCountV1(fullOut, "full");
+  const elapsedMs = Math.max(1, Date.now() - started);
+  const filesPerSec = Number(((scannedTotal * 1000) / elapsedMs).toFixed(1));
+
+  return {
+    files_generated: filesGenerated,
+    shard_count: 2,
+    scanned_total: scannedTotal,
+    duration_ms: elapsedMs,
+    files_per_sec: filesPerSec,
+    deterministic_match: s1Count + s2Count === scannedTotal && scannedTotal >= filesGenerated,
+  };
 }
 
 /**
@@ -887,8 +1238,11 @@ export async function runBenchmarkSuiteV1(
   const startSource = readSource(canonicalRoot);
   const startEvidenceSource = toEvidenceSourceV1(startSource);
   const sourceIdentity = `${startSource.head_sha}:${startSource.tree_digest}`;
+  const cpuStart = process.cpuUsage();
   const suiteStartedAt = Date.now();
   let tracks: readonly BenchmarkTrackMetricsV1[];
+  let scalability: BenchmarkScalabilityMetricsV1 | undefined;
+  let scratchDiskKb = 0;
   if (options.runTracks !== undefined) {
     tracks = await options.runTracks();
   } else {
@@ -900,11 +1254,13 @@ export async function runBenchmarkSuiteV1(
       const templateEvSource = toEvidenceSourceV1(templateState);
       tracks = [
         evaluateReviewTrackV1(),
-        await evaluateSecurityTrackV1(scratchRoot, templateDir),
+        await evaluateSecurityTrackV1(scratchRoot, templateDir, templateState),
         await evaluateEvidenceTrackV1(scratchRoot, templateDir, templateEvSource),
         await evaluateClaimVerifyTrackV1(scratchRoot, templateDir, templateState, templateEvSource),
         await evaluateReleaseTrackV1(scratchRoot, templateDir, templateState, templateEvSource),
       ];
+      scalability = await evaluateScalabilityV1(scratchRoot, templateDir, templateState);
+      scratchDiskKb = collectDirectorySizeKbV1(scratchRoot);
     } finally {
       rmSync(scratchRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
@@ -913,7 +1269,13 @@ export async function runBenchmarkSuiteV1(
   const endSource = readSource(canonicalRoot);
   const drifted = hasSourceDriftedV1(startSource, endSource);
   const totalDurationMs = Date.now() - suiteStartedAt;
-  let report = assembleBenchmarkReportV1(tracks, sourceIdentity, drifted, totalDurationMs);
+  const cpuDelta = process.cpuUsage(cpuStart);
+  let report = assembleBenchmarkReportV1(tracks, sourceIdentity, drifted, totalDurationMs, {
+    cpuUserMs: Number((cpuDelta.user / 1000).toFixed(1)),
+    cpuSystemMs: Number((cpuDelta.system / 1000).toFixed(1)),
+    scratchDiskKb,
+    ...(scalability === undefined ? {} : { scalability }),
+  });
 
   if (options.record === true && !report.source_drifted) {
     const rec = await recordEvidenceV1(canonicalRoot, {
@@ -932,14 +1294,19 @@ export async function runBenchmarkSuiteV1(
 
 export function renderBenchmarkTerminalV1(report: BenchmarkSuiteReportV1): string {
   const lines = [
-    `=== Ascout Benchmark (${escapeTerminalText(report.outcome)}) ===`,
+    `=== Ascout Benchmark (${escapeTerminalText(report.outcome)}) [corpus ${report.corpus_version}] ===`,
     `source: ${escapeTerminalText(report.source_identity)}`,
-    `duration: ${report.total_duration_ms}ms (peak_rss=${report.resource_usage.peak_rss_mb}MB, ${report.resource_usage.platform}, ${escapeTerminalText(report.resource_usage.node_version)})`,
+    `duration: ${report.total_duration_ms}ms (peak_rss=${report.resource_usage.peak_rss_mb}MB, heap=${report.resource_usage.heap_used_mb}MB, cpu=${report.resource_usage.cpu_user_ms}+${report.resource_usage.cpu_system_ms}ms, disk=${report.resource_usage.scratch_disk_kb}KB, ${report.resource_usage.platform}, ${escapeTerminalText(report.resource_usage.node_version)})`,
     `detail: ${escapeTerminalText(report.reason_text)}`,
   ];
   for (const t of report.tracks) {
     lines.push(
-      `  [${t.status}] ${t.track}: ${t.cases_passed}/${t.cases_total} (TP=${t.tp}, FP=${t.fp}, FN=${t.fn}, TN=${t.tn}, P=${t.precision}, R=${t.recall}, FPR=${t.fpr}, FNR=${t.fnr}, holdout=${t.holdout_passed}/${t.holdout_total}, ${t.duration_ms}ms)`,
+      `  [${t.status}] ${t.track}: ${t.cases_passed}/${t.cases_total} (TP=${t.tp}, FP=${t.fp}, FN=${t.fn}, TN=${t.tn}, P=${t.precision}, R=${t.recall}, F1=${t.f1}, FPR=${t.fpr}, FNR=${t.fnr}, holdout=${t.holdout_passed}/${t.holdout_total}, ${t.duration_ms}ms)`,
+    );
+  }
+  if (report.scalability !== undefined) {
+    lines.push(
+      `  [scalability] files=${report.scalability.scanned_total} (${report.scalability.files_generated} synthetic, ${report.scalability.shard_count} shards, match=${report.scalability.deterministic_match}, ${report.scalability.files_per_sec} files/s, ${report.scalability.duration_ms}ms)`,
     );
   }
   if (report.evidence_id !== undefined) {
@@ -951,21 +1318,34 @@ export function renderBenchmarkTerminalV1(report: BenchmarkSuiteReportV1): strin
 export function renderBenchmarkMarkdownV1(report: BenchmarkSuiteReportV1): string {
   const rows = report.tracks.map(
     (t) =>
-      `| ${t.track} | ${t.status} | ${t.cases_passed}/${t.cases_total} | ${t.holdout_passed}/${t.holdout_total} | ${t.tp} | ${t.fp} | ${t.fn} | ${t.tn} | ${t.precision} | ${t.recall} | ${t.fpr} | ${t.fnr} | ${t.duration_ms}ms |`,
+      `| ${t.track} | ${t.status} | ${t.cases_passed}/${t.cases_total} | ${t.holdout_passed}/${t.holdout_total} | ${t.tp} | ${t.fp} | ${t.fn} | ${t.tn} | ${t.precision} | ${t.recall} | ${t.f1} | ${t.fpr} | ${t.fnr} | ${t.duration_ms}ms |`,
   );
+  const scalabilitySection =
+    report.scalability === undefined
+      ? []
+      : [
+          "",
+          "## Scalability & Sharded Determinism",
+          "",
+          `- **Generated corpus:** ${report.scalability.files_generated} multi-language files (${report.scalability.scanned_total} total scanned across ${report.scalability.shard_count} shards)`,
+          `- **Throughput:** ${report.scalability.files_per_sec} files/s in ${report.scalability.duration_ms}ms`,
+          `- **Shard equivalence:** \`${report.scalability.deterministic_match}\``,
+        ];
   return [
     "# Ascout Benchmark Results",
     "",
     `- **Outcome:** \`${escapeTerminalText(report.outcome)}\` (\`${escapeTerminalText(report.reason_code)}\`)`,
+    `- **Corpus version:** \`${report.corpus_version}\``,
     `- **Ascout version:** \`${escapeTerminalText(report.ascout_version)}\``,
     `- **Source identity:** \`${escapeTerminalText(report.source_identity)}\``,
     `- **Total duration:** ${report.total_duration_ms}ms`,
-    `- **Environment:** peak RSS ${report.resource_usage.peak_rss_mb} MB (${report.resource_usage.platform}, \`${escapeTerminalText(report.resource_usage.node_version)}\`)`,
+    `- **Environment:** peak RSS ${report.resource_usage.peak_rss_mb} MB, heap ${report.resource_usage.heap_used_mb} MB, CPU ${report.resource_usage.cpu_user_ms}+${report.resource_usage.cpu_system_ms} ms, scratch ${report.resource_usage.scratch_disk_kb} KB (${report.resource_usage.platform}, \`${escapeTerminalText(report.resource_usage.node_version)}\`)`,
     ...(report.evidence_id === undefined ? [] : [`- **Evidence ID:** \`${escapeTerminalText(report.evidence_id)}\``]),
     "",
-    "| Track | Status | Cases Passed | Holdout | TP | FP | FN | TN | Precision | Recall | FPR | FNR | Duration |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| Track | Status | Cases Passed | Holdout | TP | FP | FN | TN | Precision | Recall | F1 | FPR | FNR | Duration |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ...rows,
+    ...scalabilitySection,
     "",
     "## Limitations",
     "",

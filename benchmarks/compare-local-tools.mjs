@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Compares Ascout's local security & deterministic review checks against locally installed developer
- * tools (`tsc`, `npm audit`, `graft`, and optional `ocr`) on a seeded ephemeral git fixture.
+ * Compares Ascout's local security, deterministic review, and claim verification checks against
+ * locally installed developer tools (`tsc`, `npm audit`, `ocr`, `gitleaks`, and optional `graft`)
+ * on a seeded multi-language ephemeral git fixture.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -11,17 +12,21 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "..");
-const cliPath = join(repoRoot, "dist", "cli.js");
+const defaultCliPath = join(repoRoot, "dist", "cli.js");
 
 function parseArgs(argv) {
   let outPath = null;
+  let cliPath = defaultCliPath;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--out" && typeof argv[i + 1] === "string") {
       outPath = resolve(argv[i + 1]);
       i += 1;
+    } else if (argv[i] === "--cli" && typeof argv[i + 1] === "string") {
+      cliPath = resolve(argv[i + 1]);
+      i += 1;
     }
   }
-  return { outPath };
+  return { outPath, cliPath };
 }
 
 function cleanGitEnv() {
@@ -81,6 +86,25 @@ function createSeededFixture() {
     "utf8",
   );
   writeFileSync(
+    join(dir, "package-lock.json"),
+    `${JSON.stringify(
+      {
+        name: "compare-fixture",
+        version: "1.0.0",
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          "": { name: "compare-fixture", version: "1.0.0" },
+          "node_modules/event-stream": { version: "3.3.6", license: "MIT" },
+          "node_modules/lodash": { version: "4.17.19", license: "MIT" },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  writeFileSync(
     join(dir, "tsconfig.json"),
     `${JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", strict: true, noEmit: true } }, null, 2)}\n`,
     "utf8",
@@ -89,10 +113,12 @@ function createSeededFixture() {
   git(["commit", "-q", "-m", "base"]);
 
   mkdirSync(join(dir, "src"), { recursive: true });
+  mkdirSync(join(dir, "app"), { recursive: true });
   writeFileSync(join(dir, "src", "clean.ts"), "export function add(a: number, b: number): number { return a + b; }\n", "utf8");
   const evalFn = ["ev", "al"].join("");
   const rfSync = ["readFile", "Sync"].join("");
   const md5Str = ["m", "d5"].join("");
+  const yamlLoad = ["yaml.", "load"].join("");
   writeFileSync(
     join(dir, "src", "issues.ts"),
     [
@@ -107,20 +133,52 @@ function createSeededFixture() {
     ].join("\n"),
     "utf8",
   );
+  writeFileSync(
+    join(dir, "app", "check.py"),
+    ["import yaml", "def parse_cfg(raw):", `    return ${yamlLoad}(raw)`, ""].join("\n"),
+    "utf8",
+  );
+  writeFileSync(join(dir, "Dockerfile"), 'FROM node:latest\nCMD ["node", "index.js"]\n', "utf8");
+  writeFileSync(
+    join(dir, "claims.json"),
+    `${JSON.stringify(
+      {
+        version: 1,
+        claims: [
+          { id: "changed-ok", kind: "files_changed", paths: ["src/clean.ts", "src/issues.ts", "app/check.py", "Dockerfile", "claims.json"] },
+          { id: "sec-claim", kind: "security_clean" },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
   return dir;
 }
 
 function main() {
+  const { outPath, cliPath } = parseArgs(process.argv.slice(2));
   if (!existsSync(cliPath)) {
-    throw new Error("Built CLI not found at dist/cli.js; run `npm run build` first.");
+    throw new Error(`Built CLI not found at ${cliPath}; run \`npm run build\` or pass --cli <path>.`);
   }
-  const { outPath } = parseArgs(process.argv.slice(2));
   const fixture = createSeededFixture();
   try {
     const secRun = runTimed(process.execPath, [cliPath, "security", "--format", "json"], fixture);
     const revRun = runTimed(process.execPath, [cliPath, "review", "--format", "json"], fixture);
-    const secJson = JSON.parse(secRun.stdout);
-    const revJson = JSON.parse(revRun.stdout);
+    const verRun = runTimed(process.execPath, [cliPath, "verify", "--claims", "claims.json", "--format", "json"], fixture);
+    const parseCliJson = (label, res) => {
+      try {
+        return JSON.parse(res.stdout);
+      } catch (err) {
+        throw new Error(
+          `Failed to parse ${label} JSON (status=${res.status}, error=${res.error}): ${err instanceof Error ? err.message : String(err)}; stderr=${res.stderr.slice(0, 400)}`,
+        );
+      }
+    };
+    const secJson = parseCliJson("ascout security", secRun);
+    const revJson = parseCliJson("ascout review", revRun);
+    const verJson = parseCliJson("ascout verify", verRun);
 
     const localTscJs = join(repoRoot, "node_modules", "typescript", "bin", "tsc");
     const tscBin = existsSync(localTscJs) ? process.execPath : findCommand("tsc");
@@ -144,9 +202,13 @@ function main() {
     if (npmBin !== null) {
       const auditRun = runTimed(npmBin, ["audit", "--json", "--offline"], fixture);
       let summary = "executed";
+      let vulnerabilityCount = null;
       try {
         const parsed = JSON.parse(auditRun.stdout || "{}");
         summary = typeof parsed.error?.code === "string" ? parsed.error.code : "parsed";
+        if (typeof parsed.metadata?.vulnerabilities?.total === "number") {
+          vulnerabilityCount = parsed.metadata.vulnerabilities.total;
+        }
       } catch {
         summary = "non_json";
       }
@@ -156,6 +218,43 @@ function main() {
         status: summary,
         exit_code: auditRun.status,
         duration_ms: auditRun.duration_ms,
+        ...(vulnerabilityCount === null ? {} : { vulnerability_count: vulnerabilityCount }),
+      };
+    }
+
+    const ocrBin = findCommand("ocr");
+    let ocrEntry = { tool: "ocr", available: false, status: "unavailable" };
+    if (ocrBin !== null) {
+      const oRun = runTimed(ocrBin, ["delegate", "preview", "--format", "json"], fixture);
+      let reviewableCount = null;
+      try {
+        const oParsed = JSON.parse(oRun.stdout || "{}");
+        if (typeof oParsed.reviewable_count === "number") {
+          reviewableCount = oParsed.reviewable_count;
+        }
+      } catch {
+        reviewableCount = null;
+      }
+      ocrEntry = {
+        tool: "ocr",
+        available: true,
+        status: oRun.status === 0 ? "PREVIEW_OK" : "ERROR",
+        exit_code: oRun.status,
+        duration_ms: oRun.duration_ms,
+        ...(reviewableCount === null ? {} : { reviewable_count: reviewableCount }),
+      };
+    }
+
+    const gitleaksBin = findCommand("gitleaks");
+    let gitleaksEntry = { tool: "gitleaks", available: false, status: "unavailable" };
+    if (gitleaksBin !== null) {
+      const gRun = runTimed(gitleaksBin, ["detect", "--no-git", "--source", ".", "--exit-code", "0"], fixture);
+      gitleaksEntry = {
+        tool: "gitleaks",
+        available: true,
+        status: gRun.status === 0 ? "COMPLETE" : "ERROR",
+        exit_code: gRun.status,
+        duration_ms: gRun.duration_ms,
       };
     }
 
@@ -172,25 +271,12 @@ function main() {
       };
     }
 
-    const ocrBin = findCommand("ocr");
-    let ocrEntry = { tool: "ocr", available: false, status: "unavailable" };
-    if (ocrBin !== null) {
-      const oVer = runTimed(ocrBin, ["--version"], fixture);
-      ocrEntry = {
-        tool: "ocr",
-        available: true,
-        version: oVer.stdout.trim().split(/\r?\n/u)[0] ?? "",
-        status: oVer.status === 0 ? "AVAILABLE" : "ERROR",
-        duration_ms: oVer.duration_ms,
-      };
-    }
-
     const report = {
-      schema_version: 1,
+      schema_version: 2,
       platform: process.platform,
       node_version: process.version,
       scope_note:
-        "Deterministic local comparison on a single seeded synthetic TypeScript fixture; measures distinct static rules vs typecheck vs lockfile audit capabilities, not open-world equivalence.",
+        "Deterministic local workload comparison on a seeded multi-language fixture (TypeScript, Python, Dockerfile, npm lockfile OSV, and agent claim manifest); compares distinct static, supply-chain, typecheck, and claim-verification capabilities rather than open-world equivalence.",
       tools: {
         ascout_security: {
           available: true,
@@ -206,10 +292,18 @@ function main() {
           finding_count: revJson.findings.length,
           rule_ids: [...new Set(revJson.findings.map((f) => f.rule_id))],
         },
+        ascout_verify: {
+          available: true,
+          exit_code: verRun.status,
+          duration_ms: verRun.duration_ms,
+          verdict: verJson.verdict,
+          predicate_count: Array.isArray(verJson.predicates) ? verJson.predicates.length : 0,
+        },
         tsc: tscEntry,
         npm_audit: npmAuditEntry,
-        graft: graftEntry,
         ocr: ocrEntry,
+        gitleaks: gitleaksEntry,
+        graft: graftEntry,
       },
     };
     const encoded = `${JSON.stringify(report, null, 2)}\n`;
