@@ -206,35 +206,43 @@ check(
 );
 
 // Check 24 (Wave 2): mcp tools/call executes ascout_sbom and ascout_capabilities cleanly
-const mcpCalls = run(shim, ["mcp"], {
+const sbomCallRes = run(shim, ["mcp"], {
   cwd: repo,
-  input: [
-    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ascout_sbom" } }),
-    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ascout_capabilities" } }),
-  ].join("\n") + "\n",
+  input: `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ascout_sbom" } })}\n`,
 });
-const mcpLines = mcpCalls.stdout.trim().split("\n").map((line) => json(line));
-const sbomCall = mcpLines[0]?.result;
-const capCall = mcpLines[1]?.result;
+const capCallRes = run(shim, ["mcp"], {
+  cwd: repo,
+  input: `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ascout_capabilities" } })}\n`,
+});
+const sbomCall = json(sbomCallRes.stdout.trim().split("\n")[0] ?? "")?.result;
+const capCall = json(capCallRes.stdout.trim().split("\n")[0] ?? "")?.result;
 const sbomPayload = json(sbomCall?.content?.[0]?.text ?? "");
 const capPayload = json(capCall?.content?.[0]?.text ?? "");
 check(
   "mcp tools/call ascout_sbom and ascout_capabilities return assurance NONE with expected schemas",
-  mcpCalls.status === 0 &&
+  sbomCallRes.status === 0 &&
+    capCallRes.status === 0 &&
     sbomCall?.isError !== true &&
     capCall?.isError !== true &&
     sbomPayload?.assurance === "NONE" &&
-    sbomPayload?.sbom?.bomFormat === "CycloneDX" &&
+    sbomPayload?.report?.sbom?.bomFormat === "CycloneDX" &&
     capPayload?.assurance === "NONE" &&
-    Array.isArray(capPayload?.claim_predicate_kinds) &&
-    capPayload.claim_predicate_kinds.length >= 24 &&
-    capPayload?.review_rules === "REV001-REV018" &&
-    capPayload?.security_rules === "SEC001-SEC023",
+    Array.isArray(capPayload?.report?.claim_predicate_kinds) &&
+    capPayload.report.claim_predicate_kinds.length >= 24 &&
+    capPayload?.report?.review_rules === "REV001-REV018" &&
+    capPayload?.report?.security_rules === "SEC001-SEC023",
   {
-    status: mcpCalls.status,
-    sbomFormat: sbomPayload?.sbom?.bomFormat ?? null,
-    capPayload: capPayload ? { assurance: capPayload.assurance, preds: capPayload.claim_predicate_kinds?.length, rev: capPayload.review_rules, sec: capPayload.security_rules } : null,
-    stderr: mcpCalls.stderr,
+    sbomStatus: sbomCallRes.status,
+    capStatus: capCallRes.status,
+    sbomFormat: sbomPayload?.report?.sbom?.bomFormat ?? null,
+    capPayload: capPayload
+      ? {
+          assurance: capPayload.assurance,
+          preds: capPayload.report?.claim_predicate_kinds?.length,
+          rev: capPayload.report?.review_rules,
+          sec: capPayload.report?.security_rules,
+        }
+      : null,
   },
 );
 
