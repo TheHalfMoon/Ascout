@@ -2,7 +2,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readBoundedRegularFileV1 } from "../../evidence/cas-store.js";
 
-export type LockEcosystemV1 = "npm" | "cargo" | "pypi";
+export type LockEcosystemV1 = "npm" | "cargo" | "pypi" | "go" | "maven";
 
 export interface LockfilePackageV1 {
   readonly ecosystem: LockEcosystemV1;
@@ -386,6 +386,140 @@ export function matchOfflineOsvAdvisoriesV1(
   return matches;
 }
 
+/** Parses `poetry.lock` or `uv.lock` TOML `[[package]]` entries into normalized PyPI PURL entries. */
+export function parsePoetryOrUvLockPurlsV1(relPath: string, content: string): readonly LockfilePackageV1[] {
+  const lines = content.split("\n");
+  const out: LockfilePackageV1[] = [];
+  let active: { name: string | null; version: string | null; line: number } | null = null;
+
+  const flush = (): void => {
+    if (active !== null && active.name !== null && active.version !== null) {
+      out.push({
+        ecosystem: "pypi",
+        name: active.name,
+        version: active.version,
+        purl: encodePurl("pypi", active.name, active.version),
+        resolved_url: null,
+        integrity: null,
+        path: relPath,
+        line: active.line,
+      });
+    }
+    active = null;
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (trimmed === "[[package]]") {
+      flush();
+      active = { name: null, version: null, line: i + 1 };
+      continue;
+    }
+    if (trimmed.startsWith("[")) {
+      flush();
+      continue;
+    }
+    if (active === null) continue;
+    const kv = /^(name|version)\s*=\s*"([^"]+)"/u.exec(trimmed);
+    if (kv === null) continue;
+    if (kv[1] === "name") active.name = kv[2]!;
+    else active.version = kv[2]!;
+  }
+  flush();
+  return out;
+}
+
+/** Parses Go `go.sum` and `go.mod` module requirements into normalized Go PURL entries. */
+export function parseGoSumOrModPurlsV1(relPath: string, content: string): readonly LockfilePackageV1[] {
+  const isSum = basename(relPath).toLowerCase() === "go.sum";
+  const lines = content.split("\n");
+  const byKey = new Map<string, { readonly pkg: LockfilePackageV1; readonly hasArchiveHash: boolean }>();
+
+  if (isSum) {
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = /^([^\s]+)\s+v([^\s/]+)(\/go\.mod)?\s+([^\s]+)\s*$/u.exec(lines[i]!.trim());
+      if (m === null) continue;
+      const name = m[1]!;
+      const version = m[2]!;
+      const hasArchiveHash = m[3] === undefined;
+      const key = `${name}@${version}`;
+      const existing = byKey.get(key);
+      if (existing !== undefined && existing.hasArchiveHash) continue;
+      byKey.set(key, {
+        hasArchiveHash,
+        pkg: {
+          ecosystem: "go",
+          name,
+          version,
+          purl: encodePurl("go", name, version),
+          resolved_url: null,
+          integrity: m[4]!,
+          path: relPath,
+          line: i + 1,
+        },
+      });
+    }
+    return [...byKey.values()].map((item) => item.pkg);
+  }
+
+  let inRequire = false;
+  const out: LockfilePackageV1[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const clean = lines[i]!.split("//")[0]!.trim();
+    if (clean.length === 0) continue;
+    if (/^require\s*\($/u.test(clean)) {
+      inRequire = true;
+      continue;
+    }
+    if (inRequire && clean === ")") {
+      inRequire = false;
+      continue;
+    }
+    const spec = inRequire ? clean : (/^require\s+(.+)$/u.exec(clean)?.[1] ?? "");
+    const mod = /^([^\s]+)\s+v([^\s]+)$/u.exec(spec.trim());
+    if (mod !== null) {
+      out.push({
+        ecosystem: "go",
+        name: mod[1]!,
+        version: mod[2]!,
+        purl: encodePurl("go", mod[1]!, mod[2]!),
+        resolved_url: null,
+        integrity: null,
+        path: relPath,
+        line: i + 1,
+      });
+    }
+  }
+  return out;
+}
+
+/** Parses Maven `pom.xml` `<dependency>` declarations with concrete versions into Maven PURL entries. */
+export function parseMavenPomPurlsV1(relPath: string, content: string): readonly LockfilePackageV1[] {
+  const out: LockfilePackageV1[] = [];
+  for (const depMatch of content.matchAll(/<dependency>([\s\S]*?)<\/dependency>/gu)) {
+    const block = depMatch[1]!;
+    const groupId = /<groupId>\s*([^<\s]+)\s*<\/groupId>/u.exec(block)?.[1];
+    const artifactId = /<artifactId>\s*([^<\s]+)\s*<\/artifactId>/u.exec(block)?.[1];
+    const version = /<version>\s*([^<\s]+)\s*<\/version>/u.exec(block)?.[1];
+    if (groupId === undefined || artifactId === undefined || version === undefined || version.includes("${")) {
+      continue;
+    }
+    const line = content.slice(0, depMatch.index).split("\n").length;
+    const name = `${groupId}:${artifactId}`;
+    out.push({
+      ecosystem: "maven",
+      name,
+      version,
+      purl: `pkg:maven/${groupId}/${artifactId}@${version}`,
+      resolved_url: null,
+      integrity: null,
+      path: relPath,
+      line,
+    });
+  }
+  return out;
+}
+
 /** Collects normalized PURL entries from any supported repository lockfiles. */
 export function collectLockfilePackagesForFileV1(relPath: string, content: string): readonly LockfilePackageV1[] {
   const base = basename(relPath).toLowerCase();
@@ -393,6 +527,9 @@ export function collectLockfilePackagesForFileV1(relPath: string, content: strin
   if (base === "pnpm-lock.yaml") return parsePnpmLockPurlsV1(relPath, content);
   if (base === "yarn.lock") return parseYarnLockPurlsV1(relPath, content);
   if (base === "cargo.lock") return parseCargoLockPurlsV1(relPath, content);
+  if (base === "poetry.lock" || base === "uv.lock") return parsePoetryOrUvLockPurlsV1(relPath, content);
+  if (base === "go.sum" || base === "go.mod") return parseGoSumOrModPurlsV1(relPath, content);
+  if (base === "pom.xml") return parseMavenPomPurlsV1(relPath, content);
   if (base === "requirements.txt" || /^requirements-[a-z0-9_.-]+\.txt$/u.test(base)) {
     return parseRequirementsPurlsV1(relPath, content);
   }
@@ -424,7 +561,18 @@ export function generateCycloneDxSbomV1(
 
   const seen = new Set<string>();
   const components: CycloneDxComponentV1[] = [];
-  for (const name of ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "requirements.txt"]) {
+  for (const name of [
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "Cargo.lock",
+    "poetry.lock",
+    "uv.lock",
+    "requirements.txt",
+    "go.sum",
+    "go.mod",
+    "pom.xml",
+  ]) {
     const rawLock = readContainedLockJsonOrTextV1(join(repoRoot, name));
     if (rawLock === null) continue;
     for (const pkg of collectLockfilePackagesForFileV1(name, rawLock)) {
@@ -514,5 +662,248 @@ export function auditLocalSpdxLicensesV1(repoRoot: string): SpdxLicenseAuditV1 {
     permissive,
     copyleft,
     unknown,
+  };
+}
+
+export interface LocalOsvLoadResultV1 {
+  readonly advisories: readonly OfflineOsvAdvisoryV1[];
+  readonly files_loaded: number;
+  readonly skipped_files: number;
+  readonly errors: readonly string[];
+}
+
+const OSV_ECOSYSTEM_MAP: Readonly<Record<string, LockEcosystemV1>> = {
+  npm: "npm",
+  "crates.io": "cargo",
+  cargo: "cargo",
+  pypi: "pypi",
+  go: "go",
+  golang: "go",
+  maven: "maven",
+};
+
+function normalizeOsvSeverityV1(rawSeverity: unknown): OfflineOsvAdvisoryV1["severity"] {
+  if (typeof rawSeverity === "string") {
+    const upper = rawSeverity.toUpperCase();
+    if (upper === "CRITICAL") return "critical";
+    if (upper === "HIGH") return "high";
+  }
+  return "medium";
+}
+
+function mapOsvJsonToAdvisoriesV1(raw: unknown): OfflineOsvAdvisoryV1[] {
+  if (typeof raw !== "object" || raw === null) return [];
+  const obj = raw as {
+    readonly id?: unknown;
+    readonly summary?: unknown;
+    readonly details?: unknown;
+    readonly database_specific?: { readonly severity?: unknown };
+    readonly affected?: unknown;
+  };
+  if (typeof obj.id !== "string" || !Array.isArray(obj.affected)) return [];
+  const severity = normalizeOsvSeverityV1(obj.database_specific?.severity);
+  let summary = `Offline OSV advisory ${obj.id}`;
+  if (typeof obj.summary === "string") summary = obj.summary;
+  else if (typeof obj.details === "string") summary = obj.details.slice(0, 160);
+  const out: OfflineOsvAdvisoryV1[] = [];
+
+  for (const affRaw of obj.affected) {
+    if (typeof affRaw !== "object" || affRaw === null) continue;
+    const aff = affRaw as {
+      readonly package?: { readonly ecosystem?: unknown; readonly name?: unknown };
+      readonly ranges?: unknown;
+      readonly database_specific?: { readonly severity?: unknown };
+    };
+    const ecoRaw = typeof aff.package?.ecosystem === "string" ? aff.package.ecosystem.toLowerCase() : "";
+    const eco = OSV_ECOSYSTEM_MAP[ecoRaw];
+    if (eco === undefined || typeof aff.package?.name !== "string" || !Array.isArray(aff.ranges)) continue;
+    const effSeverity =
+      aff.database_specific?.severity !== undefined ? normalizeOsvSeverityV1(aff.database_specific.severity) : severity;
+
+    for (const rangeRaw of aff.ranges) {
+      if (typeof rangeRaw !== "object" || rangeRaw === null || !Array.isArray((rangeRaw as { events?: unknown }).events)) {
+        continue;
+      }
+      let introduced: string | null = "0.0.0";
+      for (const evRaw of (rangeRaw as { readonly events: readonly unknown[] }).events) {
+        if (typeof evRaw !== "object" || evRaw === null) continue;
+        const ev = evRaw as { readonly introduced?: unknown; readonly fixed?: unknown };
+        if (typeof ev.introduced === "string") introduced = ev.introduced;
+        if (typeof ev.fixed === "string" && introduced !== null) {
+          out.push({
+            id: obj.id,
+            ecosystem: eco,
+            package: aff.package.name,
+            introduced,
+            fixed: ev.fixed,
+            severity: effSeverity,
+            summary,
+          });
+          introduced = null;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Loads local offline OSV JSON files (a single file or directory of `.json` advisories) with
+ * symlink refusal and bounded file reads for air-gapped `--osv-db` vulnerability matching.
+ */
+export function loadLocalOsvDatabaseV1(
+  dbPath: string,
+  options: { readonly maxFiles?: number; readonly maxFileBytes?: number } = {},
+): LocalOsvLoadResultV1 {
+  const maxFiles = options.maxFiles ?? 500;
+  const maxFileBytes = options.maxFileBytes ?? 4 * 1024 * 1024;
+  const rootStat = lstatSync(dbPath, { bigint: true, throwIfNoEntry: false });
+  if (rootStat === undefined || rootStat.isSymbolicLink()) {
+    return { advisories: [], files_loaded: 0, skipped_files: 0, errors: ["OSV database path does not exist or is a symlink."] };
+  }
+
+  const candidateFiles: string[] = [];
+  let skippedFiles = 0;
+  if (rootStat.isDirectory()) {
+    for (const entry of readdirSync(dbPath).sort()) {
+      const full = join(dbPath, entry);
+      const st = lstatSync(full, { bigint: true, throwIfNoEntry: false });
+      if (st === undefined || st.isSymbolicLink() || !st.isFile() || !entry.toLowerCase().endsWith(".json")) {
+        skippedFiles += 1;
+        continue;
+      }
+      if (candidateFiles.length >= maxFiles) {
+        skippedFiles += 1;
+        continue;
+      }
+      candidateFiles.push(full);
+    }
+  } else {
+    candidateFiles.push(dbPath);
+  }
+
+  const advisories: OfflineOsvAdvisoryV1[] = [];
+  const errors: string[] = [];
+  let filesLoaded = 0;
+
+  for (const file of candidateFiles) {
+    const read = readBoundedRegularFileV1(file, maxFileBytes);
+    if (read.kind !== "ok") {
+      skippedFiles += 1;
+      errors.push(`Skipped ${basename(file)}: ${read.kind}`);
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(read.bytes.toString("utf8")) as unknown;
+      let items: readonly unknown[];
+      if (Array.isArray(parsed)) {
+        items = parsed;
+      } else if (typeof parsed === "object" && parsed !== null) {
+        const obj = parsed as { readonly advisories?: unknown; readonly vulns?: unknown };
+        if (Array.isArray(obj.advisories)) items = obj.advisories;
+        else if (Array.isArray(obj.vulns)) items = obj.vulns;
+        else items = [obj];
+      } else {
+        items = [];
+      }
+      for (const item of items) {
+        advisories.push(...mapOsvJsonToAdvisoriesV1(item));
+      }
+      filesLoaded += 1;
+    } catch {
+      skippedFiles += 1;
+      errors.push(`Invalid JSON in OSV file: ${basename(file)}`);
+    }
+  }
+
+  return { advisories, files_loaded: filesLoaded, skipped_files: skippedFiles, errors };
+}
+
+export interface PackageVersionChangeV1 {
+  readonly ecosystem: LockEcosystemV1;
+  readonly name: string;
+  readonly from_version: string;
+  readonly to_version: string;
+  readonly purl_before: string;
+  readonly purl_after: string;
+}
+
+export interface SupplyChainDeltaV1 {
+  readonly added: readonly LockfilePackageV1[];
+  readonly removed: readonly LockfilePackageV1[];
+  readonly upgraded: readonly PackageVersionChangeV1[];
+  readonly downgraded: readonly PackageVersionChangeV1[];
+  readonly newly_introduced_advisories: readonly OfflineOsvMatchV1[];
+  readonly resolved_advisories: readonly OfflineOsvMatchV1[];
+}
+
+/**
+ * Computes deterministic lockfile dependency deltas (added, removed, upgraded, downgraded) and
+ * newly introduced vs resolved OSV advisories between base and head states.
+ */
+export function computeSupplyChainDeltaV1(
+  basePackages: readonly LockfilePackageV1[],
+  headPackages: readonly LockfilePackageV1[],
+  extraAdvisories: readonly OfflineOsvAdvisoryV1[] = [],
+): SupplyChainDeltaV1 {
+  const indexHighest = (pkgs: readonly LockfilePackageV1[]): Map<string, LockfilePackageV1> => {
+    const map = new Map<string, LockfilePackageV1>();
+    for (const pkg of pkgs) {
+      const key = `${pkg.ecosystem}\0${pkg.name.toLowerCase()}`;
+      const existing = map.get(key);
+      if (existing === undefined || compareSemverV1(pkg.version, existing.version) > 0) {
+        map.set(key, pkg);
+      }
+    }
+    return map;
+  };
+
+  const baseMap = indexHighest(basePackages);
+  const headMap = indexHighest(headPackages);
+  const added: LockfilePackageV1[] = [];
+  const removed: LockfilePackageV1[] = [];
+  const upgraded: PackageVersionChangeV1[] = [];
+  const downgraded: PackageVersionChangeV1[] = [];
+
+  for (const [key, headPkg] of headMap) {
+    const basePkg = baseMap.get(key);
+    if (basePkg === undefined) {
+      added.push(headPkg);
+      continue;
+    }
+    const cmp = compareSemverV1(headPkg.version, basePkg.version);
+    if (cmp !== 0) {
+      const change: PackageVersionChangeV1 = {
+        ecosystem: headPkg.ecosystem,
+        name: headPkg.name,
+        from_version: basePkg.version,
+        to_version: headPkg.version,
+        purl_before: basePkg.purl,
+        purl_after: headPkg.purl,
+      };
+      if (cmp > 0) upgraded.push(change);
+      else downgraded.push(change);
+    }
+  }
+  for (const [key, basePkg] of baseMap) {
+    if (!headMap.has(key)) removed.push(basePkg);
+  }
+
+  const sortByKey = <T>(items: T[], getKey: (item: T) => string): T[] =>
+    items.sort((a, b) => Buffer.compare(Buffer.from(getKey(a), "utf8"), Buffer.from(getKey(b), "utf8")));
+
+  const baseMatches = matchOfflineOsvAdvisoriesV1(basePackages, extraAdvisories);
+  const headMatches = matchOfflineOsvAdvisoriesV1(headPackages, extraAdvisories);
+  const matchKey = (m: OfflineOsvMatchV1): string => `${m.advisory.id}\0${m.package.ecosystem}\0${m.package.name.toLowerCase()}`;
+  const baseMatchKeys = new Set(baseMatches.map(matchKey));
+  const headMatchKeys = new Set(headMatches.map(matchKey));
+
+  return {
+    added: sortByKey(added, (p) => p.purl),
+    removed: sortByKey(removed, (p) => p.purl),
+    upgraded: sortByKey(upgraded, (c) => c.purl_after),
+    downgraded: sortByKey(downgraded, (c) => c.purl_after),
+    newly_introduced_advisories: headMatches.filter((m) => !baseMatchKeys.has(matchKey(m))),
+    resolved_advisories: baseMatches.filter((m) => !headMatchKeys.has(matchKey(m))),
   };
 }
