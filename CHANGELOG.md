@@ -3,9 +3,30 @@
 Ascout follows [Semantic Versioning](https://semver.org) for 0.x releases: a minor version may
 break compatibility, and each breaking change is listed under **Breaking**.
 
-## Unreleased (Post-0.4.0 Roadmap)
+## Unreleased (Post-0.5.0 Roadmap)
 
 See [`docs/POST_RELEASE_ROADMAP.md`](docs/POST_RELEASE_ROADMAP.md).
+
+## 0.5.0 (Pre-Release Candidate — Founder-Reserved Distribution Gate)
+
+Prepared across Waves 1–5 (`PRs #813–#817`, following the `0.4.0` baseline PR `#812`; not published to npm and not tagged/published as a GitHub Release pending founder-reserved release/signing authorization; `"private": true` retained). AI reviews across every commit follow Constitution Amendment A09 + Open-Code-Review (`ocr`) rules and are explicitly labeled as non-human AI reviews. Changes since `0.4.0`:
+
+- **Cryptographic provenance, 24-predicate claim verifier & expanded static/SBOM engines (Wave 1, PR #813):**
+  - Added DSSE / in-toto v1 / SLSA v1 / Sigstore-compatible attestation signing and verification (`src/evidence/provenance.ts`, `ascout evidence attest` / `verify-attestation`, ephemeral vs pinned-key vs org-key vs Sigstore trust tiers, and manifest integration).
+  - Expanded `ascout verify` from 15 to 24 `CLAIM_PREDICATE_KINDS` (adding `files_created`, `files_deleted`, `dependency_installed`, `security_findings_absent`, `benchmark_passed`, `browser_verified`, `app_installed`, `git_commit_verified`, `ci_workflow_passed`) with 6 explicit classifications (`VERIFIED`, `REFUTED`, `INSUFFICIENT_EVIDENCE`, `INVALID_EVIDENCE`, `STALE_EVIDENCE`, `UNSUPPORTED_CLAIM`).
+  - Expanded deterministic review (`REV013–REV018`: tautological/empty assertions, skipped tests, production stubs, suppression pragmas, hardcoded/fabricated metrics, Unicode bidi/zero-width spoofing) and security (`SEC021–SEC023`: Unicode trojan-source, GitHub Actions/Dockerfile hygiene, offline OSV/lockfile checks), plus `--max-files` & `--shard k/N` security scanning, CycloneDX 1.5 SBOM (`src/assurance/security/sbom.ts`), and local SPDX license auditing.
+- **Universal agent/CI scaffolding, read-only MCP & Windows Edge sandbox E2E (Wave 2, PR #814):**
+  - Added non-destructive `ascout init --agent <claude|codex|cursor|gemini|opencode|antigravity|all> --hooks --ci` scaffolding (`src/integrations/scaffold.ts`) generating portable `npx --no-install ascout mcp` configs, `.githooks/*`, and `.github/workflows/ascout-verify.yml`.
+  - Expanded `ascout mcp` from 8 to 10 read-only tools adding `ascout_sbom` and `ascout_capabilities` (both `assurance: "NONE"`).
+  - Hardened Windows sandboxed browser binary resolution (Edge + Chromium Playwright detection) and E2E coverage.
+- **Ascout Studio UI & read-only API expansion (Wave 3, PR #815):**
+  - Added `attested_count` / `provenance_tier` on `GET /api/overview`, `GET /api/sbom`, `GET /api/capabilities`, and CSRF-guarded read-only (`record: false`) `POST /api/verify`.
+  - Upgraded Studio SPA (`src/serve/studio-ui.ts`) with theme toggle, tab navigation, KPI strip + copy actions, clickable severity filters, DSSE/CAS badges, `#sbom-card`, `#claims-card` Claim Verifier workbench, and `#capabilities-card` with CSP `style-src 'self'` compliance verified in live headless Edge E2E.
+- **`AscoutBench` v0.5 & local tool comparison v2 (Wave 4, PR #816):**
+  - Expanded offline `AscoutBench` (`src/benchmark/suite.ts`) to 95 seeded cases / 36 labeled holdouts across all 5 tracks (`precision=1`, `recall=1`, `tpr=1`, `f1=1`, `fpr=0`, `fnr=0`), added `tpr`, unrounded `f1`, heap/CPU/scratch-disk telemetry, and 160-file 2-shard multi-language scalability determinism verification.
+  - Upgraded `benchmarks/compare-local-tools.mjs` (`schema_version: 2`) comparing `ascout security`, `ascout review`, `ascout verify`, `tsc`, `npm audit`, `ocr`, `gitleaks`, and `graft` across a multi-language fixture.
+- **`0.5.0` release qualification & completion packet (Wave 5, PR #817):**
+  - Expanded `.github/scripts/rc-qualify.mjs` from 19 to 24 checks covering `--max-files`/`--shard`, `REV013`, extended `verify`, `init --agent claude --hooks --ci`, and 10-tool `mcp` (`ascout_sbom`, `ascout_capabilities`), plus retained `0.5.0` tarball/SBOM/license/`0.4.0 -> 0.5.0` upgrade artifacts.
 
 ## 0.4.0 (Pre-Release Candidate — Founder-Reserved Distribution Gate)
 

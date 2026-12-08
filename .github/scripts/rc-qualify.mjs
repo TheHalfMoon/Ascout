@@ -121,9 +121,130 @@ check(
 
 const mcp = run(shim, ["mcp"], { cwd: repo, input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n` });
 const tools = json(mcp.stdout.split("\n")[0] ?? "")?.result?.tools?.map((tool) => tool.name) ?? [];
-// Exactly these 8 read-only tools (E8, E11a, PR 10). Nothing that runs `check`, `test`, or `init`.
-const MCP_TOOLS = ["ascout_review", "ascout_security", "ascout_doctor", "ascout_test_plan", "ascout_policy", "ascout_last_check", "ascout_evidence", "ascout_release"];
-check("mcp: exactly the eight read-only tools, exit 0 when stdin closes", mcp.status === 0 && JSON.stringify(tools) === JSON.stringify(MCP_TOOLS), { status: mcp.status, tools, stderr: mcp.stderr });
+// Exactly these 10 read-only tools (E8, E11a, Wave 2 PR #814). Nothing that runs `check`, `test`, or `init`.
+const MCP_TOOLS = [
+  "ascout_review",
+  "ascout_security",
+  "ascout_doctor",
+  "ascout_test_plan",
+  "ascout_policy",
+  "ascout_last_check",
+  "ascout_evidence",
+  "ascout_release",
+  "ascout_sbom",
+  "ascout_capabilities",
+];
+check("mcp: exactly the ten read-only tools, exit 0 when stdin closes", mcp.status === 0 && JSON.stringify(tools) === JSON.stringify(MCP_TOOLS), { status: mcp.status, tools, stderr: mcp.stderr });
+
+// Check 20 (Wave 1): security sharding / max-files bounding
+const secShard = run(shim, ["security", "--max-files", "10", "--shard", "1/2", "--format", "json"], { cwd: repo, env: { ...process.env, ASCOUT_GITLEAKS_PATH: "" } });
+const secShardJson = json(secShard.stdout);
+check(
+  "security --max-files 10 --shard 1/2: exit 4, 0 findings, PARTIAL coverage",
+  secShard.status === 4 && secShardJson?.counts?.total === 0 && secShardJson?.coverage?.state === "PARTIAL",
+  secShard,
+);
+
+// Check 21 (Wave 1): review detects REV013 tautological test
+mkdirSync(join(repo, "tests"), { recursive: true });
+writeFileSync(join(repo, "tests", "taut.test.ts"), 'it("t", () => { expect(true).toBe(true); });\n');
+const revTaut = run(shim, ["review", "--format", "json"], { cwd: repo });
+rmSync(join(repo, "tests"), { recursive: true, force: true });
+check(
+  "review detects REV013 tautological assertion (exit 1)",
+  revTaut.status === 1 && (json(revTaut.stdout)?.findings ?? []).some((f) => f.rule_id === "REV013"),
+  revTaut,
+);
+
+// Check 22 (Wave 1): verify v0.5 extended predicates + INSUFFICIENT_EVIDENCE classification
+const headSha = run("git", ["rev-parse", "HEAD"], { cwd: repo, shell: false }).stdout.trim();
+writeFileSync(join(repo, "added.txt"), "added\n");
+writeFileSync(
+  join(repo, "claims-v05.json"),
+  `${JSON.stringify({
+    version: 1,
+    claims: [
+      { id: "c-create", kind: "files_created", paths: ["added.txt"] },
+      { id: "c-git", kind: "git_commit_verified", commit_sha: headSha },
+      { id: "c-runtime", kind: "runtime_healthy" },
+    ],
+  })}\n`,
+);
+const verV05 = run(shim, ["verify", "--claims", "claims-v05.json", "--format", "json"], { cwd: repo });
+rmSync(join(repo, "added.txt"), { force: true });
+rmSync(join(repo, "claims-v05.json"), { force: true });
+const verV05Json = json(verV05.stdout);
+const verV05Map = new Map((verV05Json?.predicates ?? []).map((p) => [p.id, p.classification]));
+check(
+  "verify v0.5 evaluates files_created/git_commit_verified VERIFIED and unbacked runtime_healthy INSUFFICIENT_EVIDENCE (exit 4)",
+  verV05.status === 4 &&
+    verV05Map.get("c-create") === "VERIFIED" &&
+    verV05Map.get("c-git") === "VERIFIED" &&
+    verV05Map.get("c-runtime") === "INSUFFICIENT_EVIDENCE",
+  verV05,
+);
+
+// Check 23 (Wave 2): init --agent claude --hooks --ci generates portable repo configs
+const initRepo = join(root, "init-repo");
+mkdirSync(initRepo);
+const initGit = (...args) => run("git", args, { cwd: initRepo, shell: false });
+initGit("init", "-q");
+initGit("config", "user.name", "rc");
+initGit("config", "user.email", "rc@example.invalid");
+initGit("config", "commit.gpgsign", "false");
+writeFileSync(join(initRepo, "README.md"), "# rc init\n");
+initGit("add", ".");
+initGit("commit", "-qm", "base");
+const initRes = run(shim, ["init", "--agent", "claude", "--hooks", "--ci"], { cwd: initRepo });
+const initMcpRaw = existsSync(join(initRepo, ".mcp.json")) ? readFileSync(join(initRepo, ".mcp.json"), "utf8") : "";
+const initCiExists = existsSync(join(initRepo, ".github", "workflows", "ascout-verify.yml"));
+const initHookExists = existsSync(join(initRepo, ".githooks", "pre-commit"));
+check(
+  "init --agent claude --hooks --ci writes portable .mcp.json, hooks, and CI workflow (exit 0)",
+  initRes.status === 0 && initMcpRaw.includes("npx") && !initMcpRaw.includes(prefix) && initCiExists && initHookExists,
+  { status: initRes.status, initMcpRaw: initMcpRaw.slice(0, 300), initCiExists, initHookExists, stderr: initRes.stderr },
+);
+
+// Check 24 (Wave 2): mcp tools/call executes ascout_sbom and ascout_capabilities cleanly
+const sbomCallRes = run(shim, ["mcp"], {
+  cwd: repo,
+  input: `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ascout_sbom" } })}\n`,
+});
+const capCallRes = run(shim, ["mcp"], {
+  cwd: repo,
+  input: `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ascout_capabilities" } })}\n`,
+});
+const sbomCall = json(sbomCallRes.stdout.trim().split("\n")[0] ?? "")?.result;
+const capCall = json(capCallRes.stdout.trim().split("\n")[0] ?? "")?.result;
+const sbomPayload = json(sbomCall?.content?.[0]?.text ?? "");
+const capPayload = json(capCall?.content?.[0]?.text ?? "");
+check(
+  "mcp tools/call ascout_sbom and ascout_capabilities return assurance NONE with expected schemas",
+  sbomCallRes.status === 0 &&
+    capCallRes.status === 0 &&
+    sbomCall?.isError !== true &&
+    capCall?.isError !== true &&
+    sbomPayload?.assurance === "NONE" &&
+    sbomPayload?.report?.sbom?.bomFormat === "CycloneDX" &&
+    capPayload?.assurance === "NONE" &&
+    Array.isArray(capPayload?.report?.claim_predicate_kinds) &&
+    capPayload.report.claim_predicate_kinds.length >= 24 &&
+    capPayload?.report?.review_rules === "REV001-REV018" &&
+    capPayload?.report?.security_rules === "SEC001-SEC023",
+  {
+    sbomStatus: sbomCallRes.status,
+    capStatus: capCallRes.status,
+    sbomFormat: sbomPayload?.report?.sbom?.bomFormat ?? null,
+    capPayload: capPayload
+      ? {
+          assurance: capPayload.assurance,
+          preds: capPayload.report?.claim_predicate_kinds?.length,
+          rev: capPayload.report?.review_rules,
+          sec: capPayload.report?.security_rules,
+        }
+      : null,
+  },
+);
 
 // C1: the dependency-free publish entry point runs straight from the installed package, with no
 // other packages, and refuses missing configuration with exit 2 before any network call.
@@ -151,4 +272,9 @@ check("npm uninstall removes the package and shim", uninstall.status === 0 && !e
 
 const passed = checks.every((entry) => entry.pass);
 writeFileSync(resultPath, `${JSON.stringify({ platform: process.platform, arch: process.arch, node: process.version, tarball, passed, checks }, null, 2)}\n`);
+try {
+  rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+} catch {
+  // Best-effort temporary workspace cleanup after qualification results are written.
+}
 process.exit(passed ? 0 : 1);
